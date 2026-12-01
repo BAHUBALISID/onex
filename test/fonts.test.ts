@@ -3,13 +3,20 @@
  */
 import { describe, expect, it } from 'vitest';
 import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { FontManager, parseFont } from '../src/fonts/index.js';
 
 const FIXTURES = new URL('./fixtures/fonts/', import.meta.url);
 const NOTO_DEVA = new URL('NotoSansDevanagari-Regular.ttf', FIXTURES).pathname;
 const NOTO_ARABIC = new URL('NotoSansArabic-Regular.ttf', FIXTURES).pathname;
 const NOTO_TAMIL = new URL('NotoSansTamil-Regular.ttf', FIXTURES).pathname;
-const SYSTEM_EMOJI = '/usr/share/fonts/truetype/emoji/NotoColorEmoji.ttf';
+// Noto Color Emoji lives in different directories per distro/image.
+const EMOJI_CANDIDATES = [
+  '/usr/share/fonts/truetype/emoji/NotoColorEmoji.ttf',
+  '/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf',
+  '/usr/share/fonts/truetype/noto-emoji/NotoColorEmoji.ttf',
+];
+const SYSTEM_EMOJI = EMOJI_CANDIDATES.find((p) => existsSync(p));
 const SYSTEM_SANS = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf';
 
 describe('font parser', () => {
@@ -37,7 +44,9 @@ describe('font parser', () => {
     }
   });
 
-  it('detects color emoji tables (CBDT/CBLC)', async () => {
+  it('detects color emoji tables (CBDT/CBLC)', async ({ skip }) => {
+    // System font availability differs per image; skip where absent.
+    if (!SYSTEM_EMOJI) skip('Noto Color Emoji not installed on this system');
     const buf = await readFile(SYSTEM_EMOJI);
     const info = parseFont(buf, SYSTEM_EMOJI);
     expect(info.family).toBe('Noto Color Emoji');
