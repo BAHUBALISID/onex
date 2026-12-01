@@ -1,0 +1,692 @@
+/**
+ * ONEX — public engine API.
+ *
+ * ONEX.launch() starts (or connects to) a rendering backend and returns an
+ * ONEXEngine. Documents are created per-engine, rendered via the backend,
+ * then optimized with ONEX's own PDF pipeline.
+ *
+ * The default backend is Chromium via playwright-core: the library never
+ * downloads a browser; users point it at an executable (env ONEX_CHROME_PATH,
+ * an explicit executablePath, or a system-installed Chrome/Chromium).
+ */
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import type { Browser, BrowserContext } from 'playwright-core';
+import { chromium } from 'playwright-core';
+import { FontManager, type FontInspectionReport, type RegisteredFont } from './fonts/index.js';
+import {
+  checkFilePath,
+  checkInputSize,
+  checkUrl,
+  resolveSecurity,
+  SecurityError,
+  type ResolvedSecurity,
+  type SecurityOptions,
+} from './security.js';
+import { optimizePdf, type OptimizeReport, type OptimizationLevel } from './optimize/index.js';
+import { inspectPdf, validatePdf, extractText, type PdfInspection, type ValidationResult } from './inspect/index.js';
+import { analyzeText, type TextDiagnostics } from './unicode/index.js';
+
+export const VERSION = '1.0.1';
+
+export type Backend = 'chromium';
+
+export interface LaunchOptions {
+  backend?: Backend;
+  /** Path to a Chromium/Chrome executable. Falls back to ONEX_CHROME_PATH, then system discovery. */
+  executablePath?: string;
+  /** Extra Chromium command-line switches (validated against a denylist). */
+  args?: string[];
+  /** Security policy for untrusted content. */
+  security?: SecurityOptions;
+  /** Headless mode; always headless in ONEX. */
+  headless?: boolean;
+}
+
+export interface Capabilities {
+  backend: Backend;
+  chromiumVersion: string | null;
+  features: Record<string, boolean>;
+  notes: string[];
+}
+
+/** Page geometry. Units are PDF points at 72dpi. */
+export interface PageSize {
+  width: number;
+  height: number;
+}
+
+export type FormatName = 'A3' | 'A4' | 'A5' | 'Letter' | 'Legal' | 'Tabloid';
+
+export const PAGE_FORMATS: Record<FormatName, PageSize> = {
+  A3: { width: 842, height: 1191 },
+  A4: { width: 595, height: 842 },
+  A5: { width: 420, height: 595 },
+  Letter: { width: 612, height: 792 },
+  Legal: { width: 612, height: 1008 },
+  Tabloid: { width: 792, height: 1224 },
+};
+
+export interface Margins {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+export interface DocumentMetadata {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  creator?: string;
+  producer?: string;
+}
+
+export interface RenderOptions {
+  format?: FormatName;
+  /** Custom page size; overrides `format`. Points at 72dpi. */
+  size?: PageSize;
+  landscape?: boolean;
+  margins?: Margins;
+  optimize?: OptimizationLevel;
+  printBackground?: boolean;
+  /** HTML template for headers/footers ({pageNumber} {totalPages}). */
+  headerTemplate?: string;
+  footerTemplate?: string;
+  /** Prefer CSS @page rules over the options here. Default true. */
+  preferCSSPageSize?: boolean;
+  /** Attach registered fonts into the page before rendering. Default true. */
+  injectFonts?: boolean;
+  /** Tagged PDF (accessibility structure). Default false (smaller output). */
+  tagged?: boolean;
+}
+
+export interface DocumentReport {
+  byteLength: number;
+  pageCount: number;
+  fonts: PdfInspection['fonts'];
+  images: PdfInspection['images'];
+  diagnostics: TextDiagnostics | null;
+  optimization: OptimizeReport | null;
+}
+
+/** Chromium switches that must never be passed (they disable sandboxing etc.). */
+const FORBIDDEN_SWITCHES = new Set([
+  '--no-sandbox',
+  '--disable-web-security',
+  '--allow-file-access-from-files',
+  '--remote-debugging-port',
+  '--remote-allow-origins',
+  '--disable-site-isolation-trials',
+  '--no-zygote',
+]);
+
+function validateArgs(args: string[]): string[] {
+  for (const a of args) {
+    const key = a.split('=')[0];
+    if (FORBIDDEN_SWITCHES.has(key)) {
+      throw new SecurityError(
+        `Refusing to launch Chromium with ${key}: it disables browser security. ` +
+          `ONEX never disables the sandbox by default (see SECURITY.md).`,
+        'ONEX_UNSAFE_BROWSER_ARG',
+      );
+    }
+  }
+  return args;
+}
+
+/** Find a usable Chromium executable: explicit, env, or common system paths. */
+async function findChromium(explicit?: string): Promise<string | null> {
+  const candidates: string[] = [];
+  if (explicit) candidates.push(explicit);
+  if (process.env.ONEX_CHROME_PATH) candidates.push(process.env.ONEX_CHROME_PATH);
+  const { existsSync, readdirSync } = await import('node:fs');
+  if (process.env.HOME) {
+    // Playwright cache layout: chromium-*/chrome-linux{,64}/chrome
+    try {
+      const cacheDir = `${process.env.HOME}/.cache/ms-playwright`;
+      if (existsSync(cacheDir)) {
+        for (const entry of readdirSync(cacheDir)) {
+          if (entry.startsWith('chromium')) {
+            for (const sub of [
+              'chrome-linux64/chrome',
+              'chrome-linux/chrome',
+              'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+              'chrome-win/chrome.exe',
+            ]) {
+              const p = `${cacheDir}/${entry}/${sub}`;
+              if (existsSync(p)) candidates.push(p);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore cache scan errors
+    }
+  }
+  candidates.push(
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/local/bin/chromium',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  );
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+/** Semaphore for concurrency-limited rendering. */
+class Limiter {
+  private active = 0;
+  private queue: Array<() => void> = [];
+  constructor(private readonly max: number) {}
+  async acquire(): Promise<void> {
+    if (this.active < this.max) {
+      this.active++;
+      return;
+    }
+    await new Promise<void>((res) => this.queue.push(res));
+    this.active++;
+  }
+  release(): void {
+    this.active--;
+    const next = this.queue.shift();
+    if (next) next();
+  }
+}
+
+export class ONEXDocument {
+  private html: string | null = null;
+  private url: string | null = null;
+  private language: string | null = null;
+  private metadata: DocumentMetadata = {};
+  private renderOptions: RenderOptions = {};
+  private contentSet = false;
+  private rawBytes: Buffer | null = null;
+  private optimizedBytes: Buffer | null = null;
+  private optReport: OptimizeReport | null = null;
+  private closed = false;
+
+  constructor(
+    private readonly engine: ONEXEngine,
+    private readonly security: ResolvedSecurity,
+  ) {}
+
+  /** Provide full HTML content. */
+  async setContent(html: string): Promise<this> {
+    this.assertOpen();
+    if (typeof html !== 'string') throw new TypeError('setContent expects an HTML string');
+    checkInputSize(Buffer.byteLength(html, 'utf8'), this.security);
+    this.html = html;
+    this.url = null;
+    this.contentSet = true;
+    return this;
+  }
+
+  /** Alias of setContent. */
+  async setHTML(html: string): Promise<this> {
+    return this.setContent(html);
+  }
+
+  /** Render from a URL (subject to the security policy). */
+  async setURL(url: string): Promise<this> {
+    this.assertOpen();
+    if (typeof url !== 'string') throw new TypeError('setURL expects a string');
+    checkUrl(url, this.security, 'document');
+    this.url = url;
+    this.html = null;
+    this.contentSet = true;
+    return this;
+  }
+
+  /** Declare the document language (affects hyphenation/shaping defaults). */
+  async setLanguage(lang: string): Promise<this> {
+    this.assertOpen();
+    this.language = lang;
+    return this;
+  }
+
+  /** Set document metadata. */
+  async setMetadata(meta: DocumentMetadata): Promise<this> {
+    this.assertOpen();
+    this.metadata = { ...this.metadata, ...meta };
+    return this;
+  }
+
+  /** Set default page margins in points. */
+  async setMargins(margins: Margins): Promise<this> {
+    this.assertOpen();
+    this.renderOptions.margins = margins;
+    return this;
+  }
+
+  /** Set page size by named format or explicit dimensions. */
+  async setPageSize(size: FormatName | PageSize): Promise<this> {
+    this.assertOpen();
+    if (typeof size === 'string') {
+      const f = PAGE_FORMATS[size];
+      if (!f) throw new Error(`Unknown page format: ${size}`);
+      this.renderOptions.format = size;
+      this.renderOptions.size = undefined;
+    } else {
+      this.renderOptions.size = size;
+      this.renderOptions.format = undefined;
+    }
+    return this;
+  }
+
+  /** Configure render options in one call. */
+  async setOptions(opts: RenderOptions): Promise<this> {
+    this.assertOpen();
+    this.renderOptions = { ...this.renderOptions, ...opts };
+    return this;
+  }
+
+  /** Render and return the optimized PDF bytes. */
+  async toBuffer(opts: RenderOptions = {}): Promise<Buffer> {
+    this.assertOpen();
+    this.assertContent();
+    const merged: RenderOptions = { ...this.renderOptions, ...opts };
+    const level: OptimizationLevel = merged.optimize ?? 'balanced';
+    const bytes = await this.engine.renderInternal(this, merged);
+    this.rawBytes = bytes;
+    if (level === 'none') {
+      this.optimizedBytes = bytes;
+      this.optReport = null;
+      return bytes;
+    }
+    const { bytes: optimized, report } = optimizePdf(bytes, { level });
+    this.optimizedBytes = optimized;
+    this.optReport = report;
+    return optimized;
+  }
+
+  /** Render and write the PDF to a file. */
+  async save(path: string, opts: RenderOptions = {}): Promise<this> {
+    this.assertOpen();
+    const buf = await this.toBuffer(opts);
+    const abs = resolve(path);
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, buf);
+    return this;
+  }
+
+  /** Diagnostics on the current content: scripts, emoji, fonts. */
+  async inspect(): Promise<DocumentReport> {
+    this.assertOpen();
+    if (!this.optimizedBytes && !this.rawBytes) {
+      const source = this.html ?? '';
+      const diagnostics = source ? analyzeText(stripHtml(source)) : null;
+      return {
+        byteLength: 0,
+        pageCount: 0,
+        fonts: [],
+        images: [],
+        diagnostics,
+        optimization: null,
+      };
+    }
+    const bytes = this.optimizedBytes ?? this.rawBytes!;
+    const insp = inspectPdf(bytes);
+    const source = this.html ?? '';
+    return {
+      byteLength: bytes.length,
+      pageCount: insp.pageCount,
+      fonts: insp.fonts,
+      images: insp.images,
+      diagnostics: source ? analyzeText(stripHtml(source)) : null,
+      optimization: this.optReport,
+    };
+  }
+
+  /** Validate the rendered PDF structure. */
+  async validate(): Promise<ValidationResult> {
+    this.assertOpen();
+    const bytes = this.optimizedBytes ?? this.rawBytes;
+    if (!bytes) {
+      throw new Error('Nothing rendered yet — call toBuffer()/save() first');
+    }
+    return validatePdf(bytes);
+  }
+
+  /** Extract text (integrity verification). */
+  async extractText(): Promise<string[]> {
+    this.assertOpen();
+    const bytes = this.optimizedBytes ?? this.rawBytes;
+    if (!bytes) throw new Error('Nothing rendered yet — call toBuffer()/save() first');
+    return extractText(bytes);
+  }
+
+  /** Release per-document resources. */
+  async close(): Promise<void> {
+    this.closed = true;
+    this.html = null;
+    this.rawBytes = null;
+    this.optimizedBytes = null;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('Document is closed');
+  }
+
+  private assertContent(): void {
+    if (!this.contentSet) throw new Error('No content — call setContent()/setURL() first');
+  }
+
+  getHtml(): string | null {
+    return this.html;
+  }
+  getUrl(): string | null {
+    return this.url;
+  }
+  getLanguage(): string | null {
+    return this.language;
+  }
+  getMetadata(): DocumentMetadata {
+    return { ...this.metadata };
+  }
+}
+
+function stripHtml(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(parseInt(d, 10)));
+}
+
+export class ONEXEngine {
+  private browser: Browser | null = null;
+  private context: BrowserContext | null = null;
+  private limiter: Limiter;
+  private closed = false;
+  readonly fonts: FontManager;
+  readonly security: ResolvedSecurity;
+  private readonly backend: Backend;
+
+  private constructor(backend: Backend, security: ResolvedSecurity) {
+    this.backend = backend;
+    this.security = security;
+    this.fonts = new FontManager();
+    this.limiter = new Limiter(security.maxConcurrency);
+  }
+
+  static async launch(opts: LaunchOptions = {}): Promise<ONEXEngine> {
+    const backend: Backend = opts.backend ?? 'chromium';
+    if (backend !== 'chromium') {
+      throw new Error(`Unknown backend '${backend}'. ONEX currently supports: chromium.`);
+    }
+    const security = resolveSecurity(opts.security);
+    const engine = new ONEXEngine(backend, security);
+
+    const exe = await findChromium(opts.executablePath);
+    if (!exe) {
+      throw new Error(
+        'No Chromium executable found. Install one and either pass executablePath, ' +
+          'set ONEX_CHROME_PATH, or install a system Chrome/Chromium. ' +
+          'ONEX deliberately does not download browsers on install.',
+      );
+    }
+    const safeArgs = validateArgs(opts.args ?? []);
+    const defaultArgs = ['--disable-dev-shm-usage'];
+    engine.browser = await chromium.launch({
+      executablePath: exe,
+      headless: opts.headless ?? true,
+      args: [...defaultArgs, ...safeArgs],
+    });
+    engine.context = await engine.browser.newContext();
+    engine.installResourcePolicy(engine.context, security);
+    return engine;
+  }
+
+  /** Create a new document bound to this engine. */
+  async createDocument(): Promise<ONEXDocument> {
+    this.assertOpen();
+    return new ONEXDocument(this, this.security);
+  }
+
+  /** Package version. */
+  getVersion(): string {
+    return VERSION;
+  }
+
+  /** What this engine instance can do. */
+  async getCapabilities(): Promise<Capabilities> {
+    this.assertOpen();
+    return {
+      backend: this.backend,
+      chromiumVersion: this.browser?.version() ?? null,
+      features: {
+        html5: true,
+        css3: true,
+        flexbox: true,
+        grid: true,
+        printBackground: true,
+        pageBreakCSS: true,
+        taggedPDF: true,
+        fontSubsetting: true,
+        colorEmoji: true,
+        rightToLeft: true,
+        verticalWriting: true,
+      },
+      notes: [
+        'Chromium shapes text with HarfBuzz: Indic conjuncts, Arabic joining and emoji ZWJ sequences render natively.',
+        'Color emoji (CBDT/COLR) are embedded as Type3 glyphs by Chromium; extraction keeps the original Unicode via ActualText.',
+        'HTML/CSS support is exactly Chromium print rendering; unsupported features are Chromium bugs, not ONEX ones.',
+      ],
+    };
+  }
+
+  /** Inspect a font file (engine convenience). */
+  async inspectFontFile(pathOrBuffer: string | Buffer): Promise<FontInspectionReport> {
+    this.assertOpen();
+    let input: string | Buffer = pathOrBuffer;
+    if (typeof pathOrBuffer === 'string') {
+      input = checkFilePath(pathOrBuffer, this.security, process.cwd());
+    }
+    return this.fonts.inspectFontFile(input);
+  }
+
+  /** List fonts registered in the engine's font manager. */
+  listFonts(): RegisteredFont[] {
+    return this.fonts.list();
+  }
+
+  /** Render a document (internal; called by ONEXDocument.toBuffer). */
+  async renderInternal(doc: ONEXDocument, opts: RenderOptions): Promise<Buffer> {
+    this.assertOpen();
+    if (!this.context) throw new Error('Engine has no browser context');
+    await this.limiter.acquire();
+    let page = null;
+    const timeout = this.security.timeoutMs;
+    try {
+      page = await this.context.newPage();
+      page.setDefaultTimeout(timeout);
+
+      const url = doc.getUrl();
+      if (url) {
+        await page.goto(url, { waitUntil: 'load', timeout });
+      } else {
+        const html = doc.getHtml() ?? '';
+        const lang = doc.getLanguage();
+        const wrapped = ensureHtmlDoc(html, lang);
+        await page.setContent(wrapped, { waitUntil: 'load', timeout });
+      }
+
+      // Inject registered fonts as @font-face rules (base64, family-named).
+      if (opts.injectFonts !== false) {
+        const css = this.buildFontFaceCss();
+        if (css) {
+          await page.addStyleTag({ content: css });
+        }
+      }
+
+      const meta = doc.getMetadata();
+      if (meta.title) {
+        await page.evaluate((title) => {
+          document.title = title;
+        }, meta.title);
+      }
+
+      const format = opts.format ?? 'A4';
+      const size = opts.size ?? PAGE_FORMATS[format];
+      const landscape = opts.landscape ?? false;
+      const margins = opts.margins ?? { top: 36, bottom: 36, left: 36, right: 36 };
+
+      const pdfBuffer = await page.pdf({
+        // Chromium accepts in/mm/px but rejects 'pt'; convert points → inches.
+        width: `${(size.width / 72).toFixed(3)}in`,
+        height: `${(size.height / 72).toFixed(3)}in`,
+        landscape,
+        margin: {
+          top: `${(margins.top / 72).toFixed(3)}in`,
+          bottom: `${(margins.bottom / 72).toFixed(3)}in`,
+          left: `${(margins.left / 72).toFixed(3)}in`,
+          right: `${(margins.right / 72).toFixed(3)}in`,
+        },
+        printBackground: opts.printBackground ?? true,
+        preferCSSPageSize: opts.preferCSSPageSize ?? true,
+        displayHeaderFooter: Boolean(opts.headerTemplate || opts.footerTemplate),
+        headerTemplate: opts.headerTemplate,
+        footerTemplate: opts.footerTemplate,
+        tagged: opts.tagged ?? false,
+      });
+
+      const bytes = Buffer.from(pdfBuffer);
+      const pageMarkers = countPageObjects(bytes);
+      if (pageMarkers > this.security.maxPages) {
+        throw new SecurityError(
+          `Document has ${pageMarkers} pages (limit ${this.security.maxPages})`,
+          'ONEX_TOO_MANY_PAGES',
+        );
+      }
+      return bytes;
+    } finally {
+      if (page) {
+        try {
+          await page.close();
+        } catch {
+          // page already gone
+        }
+      }
+      this.limiter.release();
+    }
+  }
+
+  /** @font-face CSS for all registered fonts. */
+  private buildFontFaceCss(): string {
+    const parts: string[] = [];
+    for (const f of this.fonts.list()) {
+      const buf = this.fonts.fontBytes(f.id);
+      if (!buf) continue;
+      const b64 = buf.toString('base64');
+      const format = f.format === 'otf' ? 'opentype' : 'truetype';
+      parts.push(
+        `@font-face { font-family: "${f.family}"; src: url(data:font/${format};base64,${b64}) format("${format}"); font-weight: ${f.weight}; font-style: ${f.italic ? 'italic' : 'normal'}; }`,
+      );
+    }
+    return parts.join('\n');
+  }
+
+  /** Block network requests per the security policy (defense in depth). */
+  private installResourcePolicy(context: BrowserContext, security: ResolvedSecurity): void {
+    void context.route('**/*', (route) => {
+      const url = route.request().url();
+      // Handlers must return the promise; a bare `void` would deadlock the route.
+      const decide = (): 'continue' | 'abort' => {
+        try {
+          if (url.startsWith('about:') || url.startsWith('data:')) return 'continue';
+          if (url.startsWith('file:')) return security.allowFileAccess ? 'continue' : 'abort';
+          const parsed = new URL(url);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return 'abort';
+          const h = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+          if (security.blockedHosts.includes(h)) return 'abort';
+          if (security.allowedHosts && !security.allowedHosts.includes(h)) return 'abort';
+          if (security.blockPrivateNetwork) {
+            if (
+              h === 'localhost' || h.endsWith('.localhost') || h === '0.0.0.0' || h === '[::1]' || h === '::1' ||
+              /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h)
+            ) {
+              return 'abort';
+            }
+          }
+          return 'continue';
+        } catch {
+          return 'abort';
+        }
+      };
+      return decide() === 'continue' ? route.continue() : route.abort();
+    });
+  }
+
+  /** Close the browser and free resources. Idempotent. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      await this.context?.close();
+    } catch {
+      // context may already be closed
+    }
+    try {
+      await this.browser?.close();
+    } catch {
+      // browser may already be closed
+    }
+    this.context = null;
+    this.browser = null;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('Engine is closed');
+  }
+}
+
+function ensureHtmlDoc(html: string, lang: string | null): string {
+  if (/<html[\s>]/i.test(html)) {
+    if (lang && !/<html[^>]*\slang=/i.test(html)) {
+      return html.replace(/<html/i, `<html lang="${lang}"`);
+    }
+    return html;
+  }
+  return `<!DOCTYPE html><html${lang ? ` lang="${lang}"` : ''}><head><meta charset="utf-8"></head><body>${html}</body></html>`;
+}
+
+/** Count "/Type /Page" (not /Pages) objects in the PDF bytes. */
+function countPageObjects(bytes: Buffer): number {
+  const s = bytes.toString('latin1');
+  const m = s.match(/\/Type\s*\/Page[^s]/g);
+  return m ? m.length : 0;
+}
+
+/**
+ * Convenience entry point mirroring the documented API shape.
+ *   const engine = await ONEX.launch({ backend: 'chromium' });
+ */
+export const ONEX = {
+  launch: ONEXEngine.launch,
+  version: VERSION,
+};
+
+/** Standalone font inspection (no engine needed). */
+export async function inspectFont(pathOrBuffer: string | Buffer): Promise<FontInspectionReport> {
+  const fm = new FontManager();
+  return fm.inspectFontFile(pathOrBuffer);
+}
+
+export { optimizePdf, inspectPdf, validatePdf, extractText };
+export type { OptimizeReport, OptimizationLevel, PdfInspection, ValidationResult };
+export { analyzeText };
+export type { TextDiagnostics };
+export { SecurityError };
+export type { SecurityOptions, ResolvedSecurity };
+export { mergePdfs } from './merge/index.js';
+export { parsePdf } from './pdf/parser.js';

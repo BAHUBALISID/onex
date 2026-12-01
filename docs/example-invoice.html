@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="hi">
+  <head>
+    <meta charset="UTF-8" />
+    <title>माँ गायत्री ज्वेलर्स — Invoice</title>
+    <style>
+      @page { size: A4; margin: 10mm; }
+      body { font-family: sans-serif; font-size: 12pt; color: #222; }
+      h1 { color: #8b2020; font-size: 22pt; }
+      table { border-collapse: collapse; width: 100%; margin-top: 1em; }
+      th, td { border: 1px solid #999; padding: 6px 10px; text-align: left; }
+      th { background: #f2e8e8; }
+      .total { font-weight: bold; font-size: 14pt; }
+      .break { break-before: page; }
+      .avoid-break { break-inside: avoid; }
+    </style>
+  </head>
+  <body>
+    <h1>माँ गायत्री ज्वेलर्स</h1>
+    <p>Sadāshiv Colonī, Jaipur — GSTIN: 08ABCDE1234F1Z5</p>
+    <p><strong>Invoice ₹१२,३४५.५०</strong> — dated 15/03/2025</p>
+    <table>
+      <thead>
+        <tr><th>Item (वस्तु)</th><th>Qty</th><th>Rate</th><th>Amount</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>सोने की अंगूठी (Gold ring)</td><td>1</td><td>₹ 8,500.00</td><td>₹ 8,500.00</td></tr>
+        <tr><td>चाँदी की प्लेट (Silver plate)</td><td>2</td><td>₹ 1,225.25</td><td>₹ 2,450.50</td></tr>
+        <tr><td>मंगलसूत्र (Mangalsutra)</td><td>1</td><td>₹ 1,395.00</td><td>₹ 1,395.00</td></tr>
+      </tbody>
+    </table>
+    <p class="total">कुल: ₹१२,३४५.५०</p>
+    <p>धन्यवाद! Thank you for your business — شكرا — ありがとうございます</p>
+    <p>Mixed: माँ — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳 👍🏽 ❤️ 3️⃣ 🏳️‍🌈</p>
+    <p style="direction: rtl; text-align: right;">هذا نص باللغة العربية مع ترقيم ١٢٣</p>
+    <p style="font-family: serif;">Chinese: 你好世界 — Japanese: 日本語テキスト — Korean: 한국어 텍스트</p>
+    <p>Greek: Γειά σου — Cyrillic: Привет мир — Hebrew: שלום עולם — Thai: สวัสดี</p>
+    <div class="break"></div>
+    <h2>Page 2: overflow and pagination</h2>
+    <table>
+      <thead><tr><th>#</th><th>Data</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>row</td></tr><tr><td>2</td><td>row</td></tr><tr><td>3</td><td>row</td></tr>
+      </tbody>
+    </table>
+  </body>
+</html>

@@ -1,0 +1,96 @@
+{
+  "name": "@bahubalisid/onex-pdf",
+  "version": "1.0.1",
+  "description": "Universal lightweight multilingual PDF engine \u2014 Chromium rendering, Unicode 16 pipeline, font subsetting, and size optimization.",
+  "type": "module",
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/types/index.d.ts",
+  "bin": {
+    "onex": "dist/cli.cjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./unicode": {
+      "types": "./dist/types/unicode/index.d.ts",
+      "import": "./dist/esm/unicode/index.js",
+      "require": "./dist/cjs/unicode.cjs"
+    },
+    "./fonts": {
+      "types": "./dist/types/fonts/index.d.ts",
+      "import": "./dist/esm/fonts/index.js",
+      "require": "./dist/cjs/fonts.cjs"
+    },
+    "./merge": {
+      "types": "./dist/types/merge/index.d.ts",
+      "import": "./dist/esm/merge/index.js",
+      "require": "./dist/cjs/merge.cjs"
+    },
+    "./inspect": {
+      "types": "./dist/types/inspect/index.d.ts",
+      "import": "./dist/esm/inspect/index.js",
+      "require": "./dist/cjs/inspect.cjs"
+    },
+    "./optimize": {
+      "types": "./dist/types/optimize/index.d.ts",
+      "import": "./dist/esm/optimize/index.js",
+      "require": "./dist/cjs/optimize.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepublishOnly": "npm run build && npm run test",
+    "test": "npm run build && vitest run",
+    "lint": "eslint src test --ext .ts",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
+    "cli": "node dist/cli.cjs"
+  },
+  "keywords": [
+    "pdf",
+    "unicode",
+    "multilingual",
+    "hindi",
+    "devanagari",
+    "arabic",
+    "emoji",
+    "chromium",
+    "html-to-pdf",
+    "font-subsetting"
+  ],
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "playwright-core": "^1.56.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "eslint": "^9.0.0",
+    "prettier": "^3.3.3",
+    "typescript": "^5.5.0",
+    "vitest": "^2.0.0"
+  },
+  "author": "BAHUBALISID",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BAHUBALISID/onex.git"
+  },
+  "bugs": {
+    "url": "https://github.com/BAHUBALISID/onex/issues"
+  },
+  "homepage": "https://github.com/BAHUBALISID/onex#readme",
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com/"
+  }
+}
