@@ -7,15 +7,22 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [20, 22, 24]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
-      - run: npm install --no-audit --no-fund
+          node-version: ${{ matrix.node-version }}
+      - run: npm ci --no-audit --no-fund
       - run: npm run build
-      # Install a Chromium for the integration tests (ONEX auto-discovers
-      # the Playwright cache, so no ONEX_CHROME_PATH secret is needed).
-      - run: npx playwright install chromium --with-deps
+      - run: npx tsc -p tsconfig.json --noEmit
+      - run: npx playwright install chromium
+      - name: Install Linux Chromium deps
+        if: runner.os == 'Linux'
+        run: npx playwright install-deps chromium
       - run: npx vitest run

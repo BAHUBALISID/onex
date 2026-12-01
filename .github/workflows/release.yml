@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npx playwright install chromium --with-deps
+      - run: npx vitest run
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Tag $TAG_VER does not match package.json version $PKG_VER"
+            exit 1
+          fi
+      - name: Publish to npm
+        if: env.NPM_TOKEN != ''
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG="$(node -p "require('./package.json').name + '@' + require('./package.json').version")"
+          if npm view "$PKG" version >/dev/null 2>&1; then
+            echo "$PKG already published on npm; skipping"
+          else
+            npm publish --ignore-scripts --access public
+          fi
+      - name: Publish to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            p.name = ('@${{ github.repository_owner }}/' + p.name).toLowerCase();
+            fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');
+          "
+          npm config set //npm.pkg.github.com/:_authToken "${NODE_AUTH_TOKEN}"
+          PKG="$(node -p "require('./package.json').name + '@' + require('./package.json').version")"
+          if npm view "$PKG" version --registry=https://npm.pkg.github.com/ >/dev/null 2>&1; then
+            echo "$PKG already published on GitHub Packages; skipping"
+          else
+            npm publish --ignore-scripts --registry=https://npm.pkg.github.com/
+          fi
+          git checkout -- package.json
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true

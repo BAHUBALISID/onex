@@ -1,10 +1,13 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { chromium } from 'playwright-core';
 import { FontManager, type FontInspectionReport, type RegisteredFont } from './fonts/index.js';
 import { buildFontInjectionCss, buildFallbackStackScript, needsDevanagariFallback } from './fonts/runtime-fonts.js';
 import { PagePool } from './engine/page-pool.js';
+import { findChromium, runDoctor, type DoctorReport } from './doctor.js';
 import type {
   OnexTarget,
   GotoOptions,
@@ -23,6 +26,7 @@ import {
   checkFilePath,
   checkInputSize,
   checkUrl,
+  isSubresourceUrlPermitted,
   resolveSecurity,
   SecurityError,
   type ResolvedSecurity,
@@ -31,8 +35,37 @@ import {
 import { optimizePdf, type OptimizeReport, type OptimizationLevel } from './optimize/index.js';
 import { inspectPdf, validatePdf, extractText, type PdfInspection, type ValidationResult } from './inspect/index.js';
 import { analyzeText, type TextDiagnostics } from './unicode/index.js';
+import {
+  mergePdfs,
+  extractPages,
+  splitPdf,
+  watermarkPdf,
+  type MergeOptions,
+  type MergeResult,
+  type ExtractPagesResult,
+  type SplitOptions,
+  type WatermarkOptions,
+} from './merge/index.js';
 
-export const VERSION = '1.2.1';
+declare const __ONEX_VERSION__: string | undefined;
+
+function resolvePackageVersion(): string {
+  if (typeof __ONEX_VERSION__ !== 'undefined') return __ONEX_VERSION__;
+  try {
+    const here = typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
+    for (const rel of ['..', '../..']) {
+      const p = join(here, rel, 'package.json');
+      if (existsSync(p)) {
+        const parsed = JSON.parse(readFileSync(p, 'utf8')) as { version?: string };
+        if (parsed.version) return parsed.version;
+      }
+    }
+  } catch {
+  }
+  return '1.3.0';
+}
+
+export const VERSION = resolvePackageVersion();
 
 export type Backend = 'chromium';
 
@@ -57,7 +90,7 @@ export interface PageSize {
   height: number;
 }
 
-export type FormatName = 'A3' | 'A4' | 'A5' | 'Letter' | 'Legal' | 'Tabloid';
+export type FormatName = 'A3' | 'A4' | 'A5' | 'Letter' | 'Legal' | 'Tabloid' | '80mm' | '58mm';
 
 export const PAGE_FORMATS: Record<FormatName, PageSize> = {
   A3: { width: 842, height: 1191 },
@@ -66,7 +99,29 @@ export const PAGE_FORMATS: Record<FormatName, PageSize> = {
   Letter: { width: 612, height: 792 },
   Legal: { width: 612, height: 1008 },
   Tabloid: { width: 792, height: 1224 },
+  '80mm': { width: 227, height: 842 },
+  '58mm': { width: 164, height: 842 },
 };
+
+export interface BatchRenderJob {
+  html?: string;
+  url?: string;
+  options?: RenderOptions;
+  language?: string;
+  metadata?: DocumentMetadata;
+}
+
+export interface BatchRenderOptions {
+  concurrency?: number;
+  stopOnError?: boolean;
+}
+
+export interface BatchRenderResult {
+  index: number;
+  ok: boolean;
+  bytes?: Buffer;
+  error?: string;
+}
 
 const MAX_SINGLE_PAGE_HEIGHT_PT = 14400;
 
@@ -157,53 +212,6 @@ function validateArgs(args: string[], allowNoSandbox = false): string[] {
 
 function isRoot(): boolean {
   return typeof process.getuid === 'function' && process.getuid() === 0;
-}
-
-async function findChromium(explicit?: string): Promise<string | null> {
-  const candidates: string[] = [];
-  if (explicit) candidates.push(explicit);
-  if (process.env.ONEX_CHROME_PATH) candidates.push(process.env.ONEX_CHROME_PATH);
-  const { existsSync, readdirSync } = await import('node:fs');
-  if (process.env.HOME) {
-    try {
-      for (const cacheDir of [`${process.env.HOME}/.cache/ms-playwright`, `${process.env.HOME}/.cache/puppeteer`]) {
-        if (!existsSync(cacheDir)) continue;
-        for (const entry of readdirSync(cacheDir)) {
-          const isPw = entry.startsWith('chromium');
-          const isPp = cacheDir.endsWith('puppeteer');
-          if (isPw) {
-            for (const sub of [
-              'chrome-linux64/chrome',
-              'chrome-linux/chrome',
-              'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-              'chrome-win/chrome.exe',
-            ]) {
-              const p = `${cacheDir}/${entry}/${sub}`;
-              if (existsSync(p)) candidates.push(p);
-            }
-          } else if (isPp) {
-            for (const sub of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
-              const p = `${cacheDir}/${entry}/${sub}`;
-              if (existsSync(p)) candidates.push(p);
-            }
-          }
-        }
-      }
-    } catch {
-    }
-  }
-  candidates.push(
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/local/bin/chromium',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  );
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return null;
 }
 
 class Limiter {
@@ -549,6 +557,12 @@ export class ONEXDocument {
     const live = await this.livePage();
     if (typeof fn === 'string') return live.page.$eval<T>(selector, fn as string, arg);
     return live.page.$eval<T, unknown>(selector, fn as (el: Element, arg: unknown) => T, arg);
+  }
+
+  async evalOnSelectorAll<T = unknown>(selector: string, fn: string | ((els: Element[], arg: unknown) => unknown), arg?: unknown): Promise<T> {
+    const live = await this.livePage();
+    if (typeof fn === 'string') return live.page.$$eval<T>(selector, fn as string, arg);
+    return live.page.$$eval<T, unknown>(selector, fn as (els: Element[], arg: unknown) => T, arg);
   }
 
   async waitForSelector(selector: string, opts: WaitSelectorOptions = {}): Promise<this> {
@@ -990,6 +1004,48 @@ export class ONEXEngine {
     return new ONEXDocument(this, this.security);
   }
 
+  async renderBatch(jobs: BatchRenderJob[], batchOpts: BatchRenderOptions = {}): Promise<BatchRenderResult[]> {
+    this.assertOpen();
+    if (!Array.isArray(jobs)) throw new TypeError('renderBatch expects an array of jobs');
+    if (jobs.length === 0) return [];
+    const maxAllowed = Math.max(1, this.security.maxConcurrency);
+    const requested = batchOpts.concurrency ?? maxAllowed;
+    const workers = Math.max(1, Math.min(maxAllowed, Math.floor(requested), jobs.length));
+    const results: BatchRenderResult[] = new Array(jobs.length);
+    let cursor = 0;
+    let aborted = false;
+
+    const runWorker = async (): Promise<void> => {
+      while (!aborted) {
+        const idx = cursor++;
+        if (idx >= jobs.length) return;
+        const job = jobs[idx];
+        const doc = await this.createDocument();
+        try {
+          if (job.language) await doc.setLanguage(job.language);
+          if (job.metadata) await doc.setMetadata(job.metadata);
+          if (job.url) await doc.setURL(job.url);
+          else if (job.html !== undefined) await doc.setContent(job.html);
+          else throw new Error(`Batch job ${idx} requires html or url`);
+          const bytes = await doc.toBuffer(job.options ?? {});
+          results[idx] = { index: idx, ok: true, bytes };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results[idx] = { index: idx, ok: false, error: msg };
+          if (batchOpts.stopOnError) {
+            aborted = true;
+            throw err;
+          }
+        } finally {
+          await doc.close();
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    return results;
+  }
+
   getVersion(): string {
     return VERSION;
   }
@@ -1201,11 +1257,16 @@ export class ONEXEngine {
 
       const format = opts.format ?? 'A4';
       const size = opts.size ?? PAGE_FORMATS[format];
+      if (!size) {
+        throw new Error(`Unknown format: "${String(format)}"`);
+      }
+      const isThermal = !opts.size && (format === '80mm' || format === '58mm');
+      const useSinglePage = opts.singlePage ?? isThermal;
       const landscape = opts.landscape ?? false;
       const margins = opts.margins ?? { top: 0, bottom: 0, left: 0, right: 0 };
 
-      let pdfHeightPt = size.height;
-      if (opts.singlePage === true) {
+      let pdfHeightPt = isThermal ? 144 : size.height;
+      if (useSinglePage) {
         await page.addStyleTag({
           content:
             '@page { size: auto !important; margin: 0 !important; }',
@@ -1237,9 +1298,10 @@ export class ONEXEngine {
         });
         if (prevViewport) await page.setViewportSize(prevViewport);
         const neededPt = contentHeightPx * 0.75 * scale + marginTopPt + marginBottomPt;
+        const minHeightPt = isThermal ? 144 : size.height;
         pdfHeightPt = Math.min(
           MAX_SINGLE_PAGE_HEIGHT_PT,
-          Math.max(size.height, Math.ceil(neededPt) + 2),
+          Math.max(minHeightPt, Math.ceil(neededPt) + 2),
         );
       }
 
@@ -1259,7 +1321,7 @@ export class ONEXEngine {
               right: toChromiumLength(margins.right, 0),
             },
             printBackground: opts.printBackground ?? true,
-            preferCSSPageSize: opts.singlePage === true ? false : (opts.preferCSSPageSize ?? true),
+            preferCSSPageSize: useSinglePage ? false : (opts.preferCSSPageSize ?? true),
             displayHeaderFooter: Boolean(opts.headerTemplate || opts.footerTemplate),
             headerTemplate: opts.headerTemplate,
             footerTemplate: opts.footerTemplate,
@@ -1267,7 +1329,7 @@ export class ONEXEngine {
             scale: opts.scale && opts.scale > 0 && opts.scale <= 2 ? opts.scale : 1,
           }),
         );
-        if (opts.singlePage !== true) break;
+        if (!useSinglePage) break;
         const pages = countPageObjects(pdfBuffer);
         if (pages <= 1 || attempt >= 2 || heightPt >= MAX_SINGLE_PAGE_HEIGHT_PT) break;
         heightPt = Math.min(
@@ -1308,29 +1370,7 @@ export class ONEXEngine {
   private installResourcePolicy(context: BrowserContext, security: ResolvedSecurity): void {
     void context.route('**/*', (route) => {
       const url = route.request().url();
-      const decide = (): 'continue' | 'abort' => {
-        try {
-          if (url.startsWith('about:') || url.startsWith('data:')) return 'continue';
-          if (url.startsWith('file:')) return security.allowFileAccess ? 'continue' : 'abort';
-          const parsed = new URL(url);
-          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return 'abort';
-          const h = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-          if (security.blockedHosts.includes(h)) return 'abort';
-          if (security.allowedHosts && !security.allowedHosts.includes(h)) return 'abort';
-          if (security.blockPrivateNetwork) {
-            if (
-              h === 'localhost' || h.endsWith('.localhost') || h === '0.0.0.0' || h === '[::1]' || h === '::1' ||
-              /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h)
-            ) {
-              return 'abort';
-            }
-          }
-          return 'continue';
-        } catch {
-          return 'abort';
-        }
-      };
-      return decide() === 'continue' ? route.continue() : route.abort();
+      return isSubresourceUrlPermitted(url, security) ? route.continue() : route.abort();
     });
   }
 
@@ -1401,6 +1441,7 @@ function countPageObjects(bytes: Buffer): number {
 
 export const ONEX = {
   launch: ONEXEngine.launch,
+  doctor: (chromePath?: string) => runDoctor(VERSION, chromePath),
   version: VERSION,
 };
 
@@ -1415,5 +1456,8 @@ export { analyzeText };
 export type { TextDiagnostics };
 export { SecurityError };
 export type { SecurityOptions, ResolvedSecurity };
-export { mergePdfs } from './merge/index.js';
+export { mergePdfs, extractPages, splitPdf, watermarkPdf };
+export type { MergeOptions, MergeResult, ExtractPagesResult, SplitOptions, WatermarkOptions };
+export { runDoctor, findChromium };
+export type { DoctorReport };
 export { parsePdf } from './pdf/parser.js';

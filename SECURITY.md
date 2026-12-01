@@ -1,7 +1,7 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/BAHUBALISID/onex/main/assets/onex-logo.png" alt="ONEX" width="120" />
   <h1>ONEX Security Policy</h1>
-  <p><strong>Fail-closed defaults for rendering untrusted HTML and URLs on production servers.</strong></p>
+  <p><strong>Fail-closed defaults across rendering, PDF post-processing, HTTP server, and MCP tools.</strong></p>
 </div>
 
 ---
@@ -14,11 +14,11 @@ ONEX is engineered to render **untrusted HTML, templates, and external URLs** in
 | --- | --- | --- |
 | **Local file access** | **Denied** (`allowFileAccess: false`) | `file://` URLs and local paths outside trusted roots are rejected |
 | **Allowed URL schemes** | `https:` and `http:` only | Blocks `file:`, `javascript:`, `data:` top-level navigations, and custom schemes |
-| **SSRF / Private networks** | **Blocked** (`blockPrivateNetwork: true`) | Blocks `localhost`, `*.localhost`, `*.local`, `*.internal`, `0.0.0.0`, `10.0.0.0/8`, `127.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (cloud metadata), `::`, `::1`, `fc00::/7`, `fe80::/10` |
+| **SSRF / Private networks** | **Blocked** (`blockPrivateNetwork: true`) | Blocks `localhost`, `*.localhost`, `*.local`, `*.internal`, `0.0.0.0`, `10.0.0.0/8`, `127.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (cloud metadata), `::`, `::1`, `fc00::/7`, `fe80::/10`, and IPv4-mapped IPv6 (`::ffff:127.0.0.1`, etc.) |
 | **Input size limit** | **10 MiB** (`maxInputBytes`) | Rejects oversized HTML payloads before browser ingestion |
 | **Page limit** | **1000 pages** (`maxPages`) | Prevents unbounded page-generation DoS |
 | **Render timeout** | **30 seconds** (`timeoutMs`) | Enforced per render / live-page operation |
-| **Engine concurrency** | **4** (`maxConcurrency`) | Bounds active document rendering per engine |
+| **Engine & batch concurrency** | **4** (`maxConcurrency`) | Bounds active renders across single calls and `renderBatch()` |
 | **Browser sandbox** | **Always enforced** | Refuses unsafe Chromium flags at launch |
 
 ---
@@ -27,11 +27,16 @@ ONEX is engineered to render **untrusted HTML, templates, and external URLs** in
 
 1. **Launch-Time Switch Denylist**
    ONEX refuses to start Chromium with flags that weaken process isolation or open remote debugging surfaces (`--no-sandbox`, `--disable-web-security`, `--allow-file-access-from-files`, `--remote-debugging-port`, `--remote-allow-origins`, `--disable-site-isolation-trials`, `--no-zygote`).
-2. **Per-Request Network Validation**
-   Every navigation and sub-resource request (`<img>`, `<script>`, CSS, XHR/fetch) is checked against the active URL policy (`allowedSchemes`, `allowedHosts`, `blockedHosts`, and `blockPrivateNetwork`) to prevent SSRF and DNS/host bypasses.
-3. **Strict Path Containment**
-   `checkFilePath()` canonicalizes paths (`path.resolve`) and verifies containment within explicitly approved roots before any local resource load.
-4. **Isolated Contexts & Clean Teardown**
+2. **Unified Sub-Resource & Navigation URL Validation**
+   Every navigation and browser sub-resource request (`<img>`, `<script>`, CSS, XHR/fetch) passes through the unified `checkUrl` / `isSubresourceUrlPermitted` policy — blocking private networks, IPv4-mapped IPv6 bypasses, and `file://` access outside `fileAccessRoot`.
+3. **Strict Path Containment (`path.relative`)**
+   `checkFilePath()` and `file://` URL validation resolve canonical paths and check containment via `path.relative`, preventing sibling-prefix bypasses (e.g. `/srv/docs-secret` when `fileAccessRoot` is `/srv/docs`) and enforcing cross-platform path boundaries.
+4. **PDF Content-Stream Sanitization**
+   `watermarkPdf()` strips control characters, bounds text length (`<= 500`), and escapes PDF literal string delimiters (`(`, `)`, `\`) so user-supplied watermark strings cannot inject PDF operators.
+5. **Microservice & MCP Hardening**
+   - `onex serve` binds to `127.0.0.1` by default, enforces request body caps (`413` early abort), validates Bearer/`x-api-key` tokens via SHA-256 + `crypto.timingSafeEqual`, sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, and applies full SSRF protection on `/render`.
+   - `onex mcp` confines all file reads and writes via `checkFilePath` against explicit security roots (`process.cwd()` or `fileAccessRoot`).
+6. **Isolated Contexts & Clean Teardown**
    Each document runs in an isolated `BrowserContext` (no shared cookies, cache, or storage). Contexts and pages close in `finally` blocks, and `engine.close()` tears down resources idempotently.
 
 ---
@@ -69,7 +74,7 @@ const engine = await ONEX.launch({
 
 On hosts where `kernel.apparmor_restrict_unprivileged_userns=1` blocks Chromium's user-namespace sandbox when running as `uid=0` (e.g., PM2 as `root`):
 
-- **Recommended:** Run the Node service under a dedicated non-root user.
+- **Recommended:** Run the Node service under a dedicated non-root user (the included `Dockerfile` uses `USER node`).
 - **Trusted internal inputs only:** Pass `allowInsecureSandboxForRoot: true` to `ONEX.launch()`. Never enable this when rendering untrusted user HTML or URLs.
 
 ---
@@ -87,7 +92,7 @@ All policy violations throw `SecurityError` (`err.code`):
 | `ONEX_SCHEME_BLOCKED` | URL scheme not in `allowedSchemes` |
 | `ONEX_HOST_BLOCKED` | Host matches `blockedHosts` |
 | `ONEX_HOST_NOT_ALLOWED` | Host missing from `allowedHosts` allowlist |
-| `ONEX_PRIVATE_NETWORK` | Host resolves to loopback, link-local, metadata, or RFC1918/ULA range |
+| `ONEX_PRIVATE_NETWORK` | Host resolves to loopback, link-local, metadata, CGNAT, or RFC1918/ULA range |
 | `ONEX_INPUT_TOO_LARGE` | HTML payload exceeds `maxInputBytes` |
 | `ONEX_TOO_MANY_PAGES` | Document exceeds `maxPages` |
 | `ONEX_FILE_NOT_FOUND` / `ONEX_NOT_A_FILE` | Target local asset does not exist or is not a regular file |

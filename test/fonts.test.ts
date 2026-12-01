@@ -1,19 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { FontManager, parseFont } from '../src/fonts/index.js';
 
 const FIXTURES = new URL('./fixtures/fonts/', import.meta.url);
-const NOTO_DEVA = new URL('NotoSansDevanagari-Regular.ttf', FIXTURES).pathname;
-const NOTO_ARABIC = new URL('NotoSansArabic-Regular.ttf', FIXTURES).pathname;
-const NOTO_TAMIL = new URL('NotoSansTamil-Regular.ttf', FIXTURES).pathname;
+const NOTO_DEVA = fileURLToPath(new URL('NotoSansDevanagari-Regular.ttf', FIXTURES));
+const NOTO_ARABIC = fileURLToPath(new URL('NotoSansArabic-Regular.ttf', FIXTURES));
+const NOTO_TAMIL = fileURLToPath(new URL('NotoSansTamil-Regular.ttf', FIXTURES));
+const BUNDLED_SANS = fileURLToPath(new URL('../src/fonts/assets/NotoSans-Regular.ttf', import.meta.url));
 const EMOJI_CANDIDATES = [
   '/usr/share/fonts/truetype/emoji/NotoColorEmoji.ttf',
   '/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf',
   '/usr/share/fonts/truetype/noto-emoji/NotoColorEmoji.ttf',
+  'C:\\Windows\\Fonts\\seguiemj.ttf',
 ];
 const SYSTEM_EMOJI = EMOJI_CANDIDATES.find((p) => existsSync(p));
-const SYSTEM_SANS = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf';
+const SYSTEM_SANS = existsSync('/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
+  ? '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+  : BUNDLED_SANS;
 
 describe('font parser', () => {
   it('parses a real Noto Devanagari font', async () => {
@@ -40,13 +45,11 @@ describe('font parser', () => {
     }
   });
 
-  it('detects color emoji tables (CBDT/CBLC)', async ({ skip }) => {
-    if (!SYSTEM_EMOJI) skip('Noto Color Emoji not installed on this system');
+  it('detects color emoji tables (CBDT/CBLC or COLR)', async ({ skip }) => {
+    if (!SYSTEM_EMOJI) skip('Color emoji font not installed on this system');
     const buf = await readFile(SYSTEM_EMOJI);
     const info = parseFont(buf, SYSTEM_EMOJI);
-    expect(info.family).toBe('Noto Color Emoji');
-    expect(info.colorTables).toContain('CBDT');
-    expect(info.colorTables).toContain('CBLC');
+    expect(info.colorTables.length).toBeGreaterThan(0);
     const cps = new Set(info.cmap.map((e) => e.unicode));
     expect(cps.has('😀'.codePointAt(0)!)).toBe(true);
   });
@@ -97,14 +100,14 @@ describe('FontManager', () => {
     await fm.register(NOTO_ARABIC);
     fm.setFallback(['Noto Sans Devanagari', 'Noto Sans Arabic']);
     const missing = fm.coverage(latin.id, 'कख').missingCodePoints;
-    const fb = fm.resolveFallback('Liberation Sans', missing);
+    const fb = fm.resolveFallback(latin.family, missing);
     expect(fb?.family).toBe('Noto Sans Devanagari');
     const missingAr = fm.coverage(latin.id, 'مرحبا').missingCodePoints;
-    const fbAr = fm.resolveFallback('Liberation Sans', missingAr);
+    const fbAr = fm.resolveFallback(latin.family, missingAr);
     expect(fbAr?.family).toBe('Noto Sans Arabic');
     await fm.register(NOTO_TAMIL);
     const missingTa = fm.coverage(latin.id, 'கர').missingCodePoints;
-    const fbTa = fm.resolveFallback('Liberation Sans', missingTa);
+    const fbTa = fm.resolveFallback(latin.family, missingTa);
     expect(fbTa?.family).toBe('Noto Sans Tamil');
   });
 });

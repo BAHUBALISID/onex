@@ -47,14 +47,16 @@ function fontsDir(): string {
     typeof __dirname !== 'undefined'
       ? __dirname
       : dirname(fileURLToPath(import.meta.url));
+  const sentinel = BUNDLED_FONTS[0].file;
   for (const cand of [
     join(here, '..', '..', 'fonts'),
     join(here, '..', 'fonts'),
     join(here, 'fonts'),
+    join(here, 'assets'),
   ]) {
-    if (existsSync(cand)) return cand;
+    if (existsSync(join(cand, sentinel))) return cand;
   }
-  return join(here, '..', 'fonts');
+  return join(here, 'assets');
 }
 
 const fontCache = new Map<string, Buffer>();

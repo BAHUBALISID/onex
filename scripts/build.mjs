@@ -5,7 +5,23 @@ import { execSync } from 'node:child_process';
 
 const root = path.resolve(import.meta.dirname, '..');
 const dist = path.join(root, 'dist');
+const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+const versionDefine = JSON.stringify(pkg.version);
+
 fs.rmSync(dist, { recursive: true, force: true });
+
+function collectTsFiles(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectTsFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
 
 const entries = {
   index: 'src/index.ts',
@@ -14,26 +30,23 @@ const entries = {
   merge: 'src/merge/index.ts',
   inspect: 'src/inspect/index.ts',
   optimize: 'src/optimize/index.ts',
+  puppeteer: 'src/puppeteer/index.ts',
+  server: 'src/server/index.ts',
+  mcp: 'src/mcp/index.ts',
 };
 
-const shared = {
+const allTs = collectTsFiles(path.join(root, 'src'));
+await build({
   bundle: false,
   format: 'esm',
   platform: 'node',
   target: 'node18',
   sourcemap: false,
   logLevel: 'warning',
-};
-
-const allTs = execSync(`find "${path.join(root, 'src')}" -name '*.ts'`, { encoding: 'utf8' })
-  .trim()
-  .split('\n')
-  .filter(Boolean);
-await build({
-  ...shared,
   entryPoints: allTs,
   outbase: path.join(root, 'src'),
   outdir: path.join(dist, 'esm'),
+  define: { __ONEX_VERSION__: versionDefine },
 });
 
 for (const name of Object.keys(entries)) {
@@ -46,7 +59,10 @@ for (const name of Object.keys(entries)) {
     sourcemap: false,
     outfile: path.join(dist, 'cjs', name === 'index' ? 'index.cjs' : `${name}.cjs`),
     external: ['playwright-core'],
-    define: { 'import.meta.url': '__filename' },
+    define: {
+      'import.meta.url': '__filename',
+      __ONEX_VERSION__: versionDefine,
+    },
   });
 }
 
@@ -59,13 +75,14 @@ await build({
   sourcemap: false,
   outfile: path.join(dist, 'cli.cjs'),
   external: ['playwright-core'],
-  define: { 'import.meta.url': '__filename' },
+  define: {
+    'import.meta.url': '__filename',
+    __ONEX_VERSION__: versionDefine,
+  },
   banner: { js: '#!/usr/bin/env node' },
 });
 
-
-execSync(`npx tsc -p "${root}/tsconfig.json"`, { stdio: 'inherit', cwd: root });
-
+execSync(`npx tsc -p "${path.join(root, 'tsconfig.json')}"`, { stdio: 'inherit', cwd: root });
 
 const fontsSrc = path.join(root, 'src', 'fonts', 'assets');
 const fontsOut = path.join(dist, 'fonts');

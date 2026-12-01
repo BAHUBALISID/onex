@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0
+Major feature, tooling, security, and cross-platform release.
+
+- **`onex-pdf/puppeteer` drop-in adapter:** 1-line migration wrapper supporting `launch()`, `newPage()`, `pdf()`, `screenshot()`, selectors, waits, and cookies with ONEX's optimizer and security defaults.
+- **Pure-JS PDF toolkit upgrades:** Cross-document stream + resource dictionary deduplication in `mergePdfs()`, new `extractPages()`, `splitPdf()`, and `watermarkPdf()` (with literal string escaping + CTM isolation), plus CLI commands `onex merge`, `onex split`, and `onex watermark`.
+- **Thermal POS presets & batch rendering:** `80mm` and `58mm` formats with automatic `singlePage` continuous height + `engine.renderBatch()` bounded worker pool.
+- **`onex serve` & `Dockerfile`:** Built-in security-hardened HTTP microservice (`GET /health`, `POST /render`, `/optimize`, `/inspect`, `/merge`, `/split`, `/watermark`) with timing-safe API key auth and body caps.
+- **`onex mcp` stdio MCP server:** Exposes ONEX render, inspection, extraction, optimization, merge, split, watermark, and doctor tools over JSON-RPC 2.0 with path confinement.
+- **`onex doctor` & build sync:** Environment diagnostics (`ONEX.doctor()` / `onex doctor --json`), build-time synced `VERSION`, pure-Node cross-platform `scripts/build.mjs`, fixed `runtime-fonts` dev/source asset discovery, and multi-OS CI + automated tag release workflow.
+- **Security hardening:** Fixed `fileAccessRoot` prefix-collision bypass via `path.relative`, blocked IPv4-mapped IPv6 (`::ffff:...`) and CGNAT SSRF ranges, and unified browser sub-resource routing with `checkUrl`.
+
 ## 1.2.3
 Documentation and package release update.
 

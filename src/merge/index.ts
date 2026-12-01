@@ -3,27 +3,160 @@ import {
   dict,
   isArray,
   isDict,
+  isName,
   isRef,
   isStream,
   name,
   ref,
+  str,
   textString,
   type IndirectObject,
   type PdfDict,
   type PdfObject,
   type ParsedPdf,
 } from '../pdf/objects.js';
-import { parsePdf } from '../pdf/parser.js';
+import { parsePdf, deref } from '../pdf/parser.js';
 import { writePdf } from '../pdf/writer.js';
+import { optimizePdf } from '../optimize/index.js';
 
 export interface MergeOptions {
   title?: string;
+  deduplicateResources?: boolean;
 }
 
 export interface MergeResult {
   bytes: Buffer;
   pageCount: number;
   documentCount: number;
+  duplicateStreamsRemoved: number;
+  duplicateObjectsRemoved: number;
+}
+
+export interface ExtractPagesResult {
+  bytes: Buffer;
+  pageCount: number;
+}
+
+export interface SplitOptions {
+  chunkSize?: number;
+  ranges?: Array<string | number[]>;
+}
+
+export interface WatermarkOptions {
+  text: string;
+  opacity?: number;
+  fontSize?: number;
+  angle?: number;
+  color?: [number, number, number];
+  position?: 'diagonal' | 'center' | 'top' | 'bottom';
+  pages?: number[] | 'all';
+}
+
+interface LeafPageEntry {
+  origObjNum: number;
+  dict: PdfDict;
+  inheritedMediaBox?: PdfObject;
+  inheritedCropBox?: PdfObject;
+  inheritedResources?: PdfObject;
+  inheritedRotate?: PdfObject;
+}
+
+function findObjNum(parsed: ParsedPdf, target: PdfDict): number {
+  for (const [num, io] of parsed.objects) {
+    if (io.object === target) return num;
+  }
+  return -1;
+}
+
+function collectLeafPages(parsed: ParsedPdf): LeafPageEntry[] {
+  const root = deref(parsed, parsed.trailer.map.get('Root'));
+  const catalog = isDict(root) ? root : undefined;
+  const pagesRef = catalog?.map.get('Pages');
+  const pagesObj = deref(parsed, pagesRef);
+  if (!isDict(pagesObj)) return [];
+
+  const leaves: LeafPageEntry[] = [];
+  const walk = (
+    node: PdfDict,
+    inherited: { mediaBox?: PdfObject; cropBox?: PdfObject; resources?: PdfObject; rotate?: PdfObject },
+    depth: number,
+  ): void => {
+    if (depth > 50) return;
+    const mediaBox = node.map.get('MediaBox') ?? inherited.mediaBox;
+    const cropBox = node.map.get('CropBox') ?? inherited.cropBox;
+    const resources = node.map.get('Resources') ?? inherited.resources;
+    const rotate = node.map.get('Rotate') ?? inherited.rotate;
+
+    const kidsRaw = deref(parsed, node.map.get('Kids'));
+    if (isArray(kidsRaw)) {
+      for (const kidRef of kidsRaw.items) {
+        const kid = deref(parsed, kidRef);
+        if (isDict(kid)) {
+          walk(kid, { mediaBox, cropBox, resources, rotate }, depth + 1);
+        }
+      }
+      return;
+    }
+
+    const type = node.map.get('Type');
+    if (isName(type) && type.name === 'Pages') return;
+    leaves.push({
+      origObjNum: findObjNum(parsed, node),
+      dict: node,
+      inheritedMediaBox: mediaBox,
+      inheritedCropBox: cropBox,
+      inheritedResources: resources,
+      inheritedRotate: rotate,
+    });
+  };
+
+  walk(pagesObj, {}, 0);
+  return leaves;
+}
+
+function remapObjectRefs(obj: PdfObject | undefined, mapping: Map<number, number>, depth = 0): PdfObject | undefined {
+  if (depth > 100 || obj === undefined || obj === null) return obj;
+  if (isRef(obj)) {
+    const to = mapping.get(obj.num);
+    return to !== undefined ? ref(to, 0) : obj;
+  }
+  if (isDict(obj)) {
+    const m = new Map<string, PdfObject>();
+    for (const [k, v] of obj.map) m.set(k, remapObjectRefs(v, mapping, depth + 1) as PdfObject);
+    return dict(m);
+  }
+  if (isArray(obj)) return array(obj.items.map((v) => remapObjectRefs(v, mapping, depth + 1) as PdfObject));
+  if (isStream(obj)) {
+    const m = new Map<string, PdfObject>();
+    for (const [k, v] of obj.dict.map) m.set(k, remapObjectRefs(v, mapping, depth + 1) as PdfObject);
+    return { ...obj, dict: dict(m) };
+  }
+  return obj;
+}
+
+function buildPageDictWithInherited(
+  leaf: LeafPageEntry,
+  parentRef: PdfObject,
+  mapFn: (o: PdfObject | undefined) => PdfObject | undefined,
+): PdfDict {
+  const m = new Map<string, PdfObject>();
+  for (const [k, v] of leaf.dict.map) {
+    m.set(k, mapFn(v) as PdfObject);
+  }
+  m.set('Parent', parentRef);
+  if (!m.has('MediaBox') && leaf.inheritedMediaBox !== undefined) {
+    m.set('MediaBox', mapFn(leaf.inheritedMediaBox) as PdfObject);
+  }
+  if (!m.has('CropBox') && leaf.inheritedCropBox !== undefined) {
+    m.set('CropBox', mapFn(leaf.inheritedCropBox) as PdfObject);
+  }
+  if (!m.has('Resources') && leaf.inheritedResources !== undefined) {
+    m.set('Resources', mapFn(leaf.inheritedResources) as PdfObject);
+  }
+  if (!m.has('Rotate') && leaf.inheritedRotate !== undefined) {
+    m.set('Rotate', mapFn(leaf.inheritedRotate) as PdfObject);
+  }
+  return dict(m);
 }
 
 export function mergePdfs(inputs: Buffer[], opts: MergeOptions = {}): MergeResult {
@@ -32,80 +165,29 @@ export function mergePdfs(inputs: Buffer[], opts: MergeOptions = {}): MergeResul
 
   const objects = new Map<number, IndirectObject>();
   let next = 3;
-  const pageCount = inputs.length;
-  void pageCount;
-
   const kids: PdfObject[] = [];
   let realPageCount = 0;
 
-  parsedDocs.forEach((parsed, docIdx) => {
+  for (const parsed of parsedDocs) {
     const mapping = new Map<number, number>();
     for (const num of parsed.objects.keys()) {
       mapping.set(num, next++);
     }
-    const mapObj = (obj: PdfObject | undefined, depth = 0): PdfObject | undefined => {
-      if (depth > 100 || obj === undefined || obj === null) return obj;
-      if (isRef(obj)) {
-        const to = mapping.get(obj.num);
-        return to !== undefined ? ref(to, 0) : obj;
-      }
-      if (isDict(obj)) {
-        const m = new Map<string, PdfObject>();
-        for (const [k, v] of obj.map) m.set(k, mapObj(v, depth + 1) as PdfObject);
-        return dict(m);
-      }
-      if (isArray(obj)) return array(obj.items.map((v) => mapObj(v, depth + 1) as PdfObject));
-      if (isStream(obj)) {
-        const m = new Map<string, PdfObject>();
-        for (const [k, v] of obj.dict.map) m.set(k, mapObj(v, depth + 1) as PdfObject);
-        return { ...obj, dict: dict(m) };
-      }
-      return obj;
-    };
     for (const [num, io] of parsed.objects) {
       if (io.object === null) continue;
       const newNum = mapping.get(num)!;
-      objects.set(newNum, { num: newNum, gen: 0, object: mapObj(io.object)! });
+      objects.set(newNum, { num: newNum, gen: 0, object: remapObjectRefs(io.object, mapping)! });
     }
 
-    const root = parsed.trailer.map.get('Root');
-    const rootObj = isRef(root) ? parsed.objects.get(root.num)?.object : root;
-    const catalog = isDict(rootObj) ? rootObj : undefined;
-    if (!catalog) throw new Error(`Input ${docIdx + 1} has no document catalog`);
-    const pagesRef = catalog.map.get('Pages');
-    const pagesObj = isRef(pagesRef)
-      ? parsed.objects.get(pagesRef.num)?.object
-      : pagesRef;
-    if (!isDict(pagesObj)) throw new Error(`Input ${docIdx + 1} has no page tree`);
-
-    const collect = (node: PdfDict, depth: number): void => {
-      if (depth > 50) return;
-      const kidsArr = node.map.get('Kids');
-      const kidsResolved = isRef(kidsArr)
-        ? parsed.objects.get(kidsArr.num)?.object
-        : kidsArr;
-      if (isArray(kidsResolved)) {
-        for (const kid of kidsResolved.items) {
-          const k = isRef(kid) ? parsed.objects.get(kid.num)?.object : kid;
-          if (isDict(k)) collect(k, depth + 1);
-        }
-      } else {
-        const m = new Map(node.map);
-        m.set('Parent', ref(2, 0));
-        const newNum = mapping.get((node as unknown as { __num?: number }).__num ?? 0);
-        void newNum;
-        let origNum = -1;
-        for (const [on, io] of parsed.objects) {
-          if (io.object === node) { origNum = on; break; }
-        }
-        const target = origNum >= 0 ? mapping.get(origNum)! : next++;
-        objects.set(target, { num: target, gen: 0, object: dict(m) });
-        kids.push(ref(target, 0));
-        realPageCount++;
-      }
-    };
-    collect(pagesObj, 0);
-  });
+    const leaves = collectLeafPages(parsed);
+    for (const leaf of leaves) {
+      const target = leaf.origObjNum >= 0 ? mapping.get(leaf.origObjNum)! : next++;
+      const pageDict = buildPageDictWithInherited(leaf, ref(2, 0), (o) => remapObjectRefs(o, mapping));
+      objects.set(target, { num: target, gen: 0, object: pageDict });
+      kids.push(ref(target, 0));
+      realPageCount++;
+    }
+  }
 
   objects.set(1, {
     num: 1,
@@ -130,7 +212,7 @@ export function mergePdfs(inputs: Buffer[], opts: MergeOptions = {}): MergeResul
     num: infoNum,
     gen: 0,
     object: dict(new Map<string, PdfObject>([
-      ['Producer', textString('ONEX ' + 'pdf')],
+      ['Producer', textString('ONEX pdf')],
       ...(opts.title ? ([['Title', textString(opts.title)]] as [string, PdfObject][]) : []),
     ])),
   });
@@ -146,10 +228,321 @@ export function mergePdfs(inputs: Buffer[], opts: MergeOptions = {}): MergeResul
     maxObjNum: next - 1,
     startXref: 0,
   };
+
+  if (opts.deduplicateResources !== false) {
+    const opt = optimizePdf(working, { level: 'balanced', stripMetadata: false });
+    return {
+      bytes: opt.bytes,
+      pageCount: realPageCount,
+      documentCount: inputs.length,
+      duplicateStreamsRemoved: opt.report.duplicateStreamsRemoved,
+      duplicateObjectsRemoved: opt.report.duplicateObjectsRemoved,
+    };
+  }
+
   const written = writePdf(working, { objectStreams: true, compressionLevel: 6 });
   return {
     bytes: written.bytes,
     pageCount: realPageCount,
     documentCount: inputs.length,
+    duplicateStreamsRemoved: 0,
+    duplicateObjectsRemoved: 0,
   };
+}
+
+export function parsePageSelection(selection: string | number[], totalPages: number): number[] {
+  if (Array.isArray(selection)) {
+    const out: number[] = [];
+    for (const p of selection) {
+      if (!Number.isInteger(p) || p < 1 || p > totalPages) {
+        throw new Error(`Invalid page number ${p} (document has ${totalPages} pages)`);
+      }
+      out.push(p);
+    }
+    if (out.length === 0) throw new Error('At least one page must be selected');
+    return out;
+  }
+
+  const trimmed = selection.trim();
+  if (!trimmed) throw new Error('Page range string cannot be empty');
+  const out: number[] = [];
+  for (const part of trimmed.split(',')) {
+    const seg = part.trim();
+    const rangeMatch = seg.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (rangeMatch) {
+      const start = parseInt(rangeMatch[1], 10);
+      const end = parseInt(rangeMatch[2], 10);
+      if (start < 1 || end < 1 || start > totalPages || end > totalPages) {
+        throw new Error(`Page range "${seg}" out of bounds (1..${totalPages})`);
+      }
+      const step = start <= end ? 1 : -1;
+      for (let i = start; step > 0 ? i <= end : i >= end; i += step) out.push(i);
+    } else if (/^\d+$/.test(seg)) {
+      const p = parseInt(seg, 10);
+      if (p < 1 || p > totalPages) {
+        throw new Error(`Page ${p} out of bounds (1..${totalPages})`);
+      }
+      out.push(p);
+    } else {
+      throw new Error(`Invalid page selector token: "${seg}"`);
+    }
+  }
+  if (out.length === 0) throw new Error('No pages selected');
+  return out;
+}
+
+export function extractPages(input: Buffer, pages: number[] | string): ExtractPagesResult {
+  const parsed = parsePdf(input);
+  const leaves = collectLeafPages(parsed);
+  if (leaves.length === 0) throw new Error('Input PDF has no pages');
+  const selectedNums = parsePageSelection(pages, leaves.length);
+
+  const objects = new Map<number, IndirectObject>();
+  let next = 3;
+  const mapping = new Map<number, number>();
+  for (const num of parsed.objects.keys()) {
+    mapping.set(num, next++);
+  }
+  for (const [num, io] of parsed.objects) {
+    if (io.object === null) continue;
+    const newNum = mapping.get(num)!;
+    objects.set(newNum, { num: newNum, gen: 0, object: remapObjectRefs(io.object, mapping)! });
+  }
+
+  const kids: PdfObject[] = [];
+  for (const oneBased of selectedNums) {
+    const leaf = leaves[oneBased - 1];
+    const pageObjNum = next++;
+    const pageDict = buildPageDictWithInherited(leaf, ref(2, 0), (o) => remapObjectRefs(o, mapping));
+    objects.set(pageObjNum, { num: pageObjNum, gen: 0, object: pageDict });
+    kids.push(ref(pageObjNum, 0));
+  }
+
+  objects.set(1, {
+    num: 1,
+    gen: 0,
+    object: dict(new Map<string, PdfObject>([
+      ['Type', name('Catalog')],
+      ['Pages', ref(2, 0)],
+    ])),
+  });
+  objects.set(2, {
+    num: 2,
+    gen: 0,
+    object: dict(new Map<string, PdfObject>([
+      ['Type', name('Pages')],
+      ['Count', kids.length],
+      ['Kids', array(kids)],
+    ])),
+  });
+
+  const working: ParsedPdf = {
+    objects,
+    trailer: dict(new Map<string, PdfObject>([
+      ['Root', ref(1, 0)],
+      ['Size', next],
+    ])),
+    bytes: input,
+    maxObjNum: next - 1,
+    startXref: 0,
+  };
+
+  const opt = optimizePdf(working, { level: 'balanced', stripMetadata: false });
+  return {
+    bytes: opt.bytes,
+    pageCount: kids.length,
+  };
+}
+
+export function splitPdf(input: Buffer, opts: SplitOptions = {}): Buffer[] {
+  const parsed = parsePdf(input);
+  const leaves = collectLeafPages(parsed);
+  if (leaves.length === 0) throw new Error('Input PDF has no pages');
+
+  if (opts.ranges && opts.ranges.length > 0) {
+    return opts.ranges.map((r) => extractPages(input, r).bytes);
+  }
+
+  const chunkSize = Math.max(1, Math.floor(opts.chunkSize ?? 1));
+  const out: Buffer[] = [];
+  for (let i = 1; i <= leaves.length; i += chunkSize) {
+    const end = Math.min(leaves.length, i + chunkSize - 1);
+    const nums: number[] = [];
+    for (let p = i; p <= end; p++) nums.push(p);
+    out.push(extractPages(input, nums).bytes);
+  }
+  return out;
+}
+
+function escapePdfLiteralText(raw: string): string {
+  const clean = raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  if (clean.length > 500) {
+    throw new Error('Watermark text exceeds maximum length of 500 characters');
+  }
+  let out = '';
+  for (const ch of clean) {
+    const code = ch.charCodeAt(0);
+    if (ch === '\\' || ch === '(' || ch === ')') {
+      out += '\\' + ch;
+    } else if (code >= 0x20 && code <= 0x7e) {
+      out += ch;
+    } else if (code <= 0xff) {
+      out += '\\' + code.toString(8).padStart(3, '0');
+    } else {
+      out += '?';
+    }
+  }
+  return out;
+}
+
+function resolveMediaBoxRect(parsed: ParsedPdf, leaf: LeafPageEntry): [number, number, number, number] {
+  const mb = deref(parsed, leaf.dict.map.get('MediaBox') ?? leaf.inheritedMediaBox);
+  if (isArray(mb) && mb.items.length >= 4) {
+    const nums = mb.items.slice(0, 4).map((x) => (typeof x === 'number' ? x : 0));
+    if (nums[2] > nums[0] && nums[3] > nums[1]) {
+      return [nums[0], nums[1], nums[2], nums[3]];
+    }
+  }
+  return [0, 0, 595, 842];
+}
+
+export function watermarkPdf(input: Buffer, opts: WatermarkOptions): Buffer {
+  if (!opts || typeof opts.text !== 'string' || !opts.text.trim()) {
+    throw new Error('watermarkPdf requires non-empty text');
+  }
+  const safeText = escapePdfLiteralText(opts.text);
+  const opacity = Math.min(1, Math.max(0.02, opts.opacity ?? 0.18));
+  const fontSize = Math.min(300, Math.max(6, opts.fontSize ?? 48));
+  const position = opts.position ?? 'diagonal';
+  const angleDeg = opts.angle ?? (position === 'diagonal' ? 45 : 0);
+  const color = opts.color ?? [0.55, 0.55, 0.55];
+  const r = Math.min(1, Math.max(0, color[0]));
+  const g = Math.min(1, Math.max(0, color[1]));
+  const b = Math.min(1, Math.max(0, color[2]));
+
+  const parsed = parsePdf(input);
+  const leaves = collectLeafPages(parsed);
+  if (leaves.length === 0) throw new Error('Input PDF has no pages');
+
+  const targetSet =
+    opts.pages && opts.pages !== 'all'
+      ? new Set(parsePageSelection(opts.pages, leaves.length))
+      : null;
+
+  let next = parsed.maxObjNum + 1;
+  const fontObjNum = next++;
+  parsed.objects.set(fontObjNum, {
+    num: fontObjNum,
+    gen: 0,
+    object: dict({
+      Type: name('Font'),
+      Subtype: name('Type1'),
+      BaseFont: name('Helvetica-Bold'),
+      Encoding: name('WinAnsiEncoding'),
+    }),
+  });
+
+  const gsObjNum = next++;
+  parsed.objects.set(gsObjNum, {
+    num: gsObjNum,
+    gen: 0,
+    object: dict({
+      Type: name('ExtGState'),
+      ca: opacity,
+      CA: opacity,
+    }),
+  });
+
+  const qSaveNum = next++;
+  parsed.objects.set(qSaveNum, {
+    num: qSaveNum,
+    gen: 0,
+    object: { kind: 'stream', dict: dict({}), raw: Buffer.from('q\n', 'latin1') },
+  });
+
+  const qRestoreNum = next++;
+  parsed.objects.set(qRestoreNum, {
+    num: qRestoreNum,
+    gen: 0,
+    object: { kind: 'stream', dict: dict({}), raw: Buffer.from('\nQ\n', 'latin1') },
+  });
+
+  leaves.forEach((leaf, idx) => {
+    const pageNum = idx + 1;
+    if (targetSet && !targetSet.has(pageNum)) return;
+
+    const [x0, y0, x1, y1] = resolveMediaBoxRect(parsed, leaf);
+    const pw = x1 - x0;
+    const ph = y1 - y0;
+    let cx = x0 + pw / 2;
+    let cy = y0 + ph / 2;
+    if (position === 'top') cy = y1 - Math.max(24, fontSize * 1.4);
+    else if (position === 'bottom') cy = y0 + Math.max(20, fontSize * 0.9);
+
+    const rad = (angleDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const approxWidth = opts.text.trim().length * fontSize * 0.52;
+    const dx = -approxWidth / 2;
+    const dy = -fontSize * 0.35;
+    const tx = cx + dx * cos - dy * sin;
+    const ty = cy + dx * sin + dy * cos;
+
+    const streamOps = [
+      'q',
+      '/ONEXGS gs',
+      `${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg`,
+      'BT',
+      `/ONEXWMF ${fontSize.toFixed(2)} Tf`,
+      `${cos.toFixed(5)} ${sin.toFixed(5)} ${(-sin).toFixed(5)} ${cos.toFixed(5)} ${tx.toFixed(2)} ${ty.toFixed(2)} Tm`,
+      `(${safeText}) Tj`,
+      'ET',
+      'Q',
+      '',
+    ].join('\n');
+
+    const overlayNum = next++;
+    parsed.objects.set(overlayNum, {
+      num: overlayNum,
+      gen: 0,
+      object: { kind: 'stream', dict: dict({}), raw: Buffer.from(streamOps, 'latin1') },
+    });
+
+    const pageMap = new Map(leaf.dict.map);
+    const existingContents = pageMap.get('Contents');
+    const contentRefs: PdfObject[] = [ref(qSaveNum, 0)];
+    if (isRef(existingContents)) {
+      contentRefs.push(existingContents);
+    } else if (isArray(existingContents)) {
+      contentRefs.push(...existingContents.items);
+    } else {
+      const resolvedArr = deref(parsed, existingContents);
+      if (isArray(resolvedArr)) contentRefs.push(...resolvedArr.items);
+    }
+    contentRefs.push(ref(qRestoreNum, 0), ref(overlayNum, 0));
+    pageMap.set('Contents', array(contentRefs));
+
+    const resRaw = deref(parsed, pageMap.get('Resources') ?? leaf.inheritedResources);
+    const resMap = isDict(resRaw) ? new Map(resRaw.map) : new Map<string, PdfObject>();
+
+    const fontDictRaw = deref(parsed, resMap.get('Font'));
+    const fontMap = isDict(fontDictRaw) ? new Map(fontDictRaw.map) : new Map<string, PdfObject>();
+    fontMap.set('ONEXWMF', ref(fontObjNum, 0));
+    resMap.set('Font', dict(fontMap));
+
+    const gsDictRaw = deref(parsed, resMap.get('ExtGState'));
+    const gsMap = isDict(gsDictRaw) ? new Map(gsDictRaw.map) : new Map<string, PdfObject>();
+    gsMap.set('ONEXGS', ref(gsObjNum, 0));
+    resMap.set('ExtGState', dict(gsMap));
+
+    pageMap.set('Resources', dict(resMap));
+
+    if (leaf.origObjNum >= 0) {
+      parsed.objects.set(leaf.origObjNum, { num: leaf.origObjNum, gen: 0, object: dict(pageMap) });
+    }
+  });
+
+  parsed.maxObjNum = next - 1;
+  const written = writePdf(parsed, { objectStreams: true, compressionLevel: 6 });
+  return written.bytes;
 }

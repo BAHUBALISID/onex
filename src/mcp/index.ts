@@ -1,0 +1,365 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import readline from 'node:readline';
+import {
+  ONEX,
+  ONEXEngine,
+  VERSION,
+  extractPages,
+  extractText,
+  inspectPdf,
+  mergePdfs,
+  optimizePdf,
+  watermarkPdf,
+  type OptimizationLevel,
+  type RenderOptions,
+  type WatermarkOptions,
+} from '../index.js';
+import { checkFilePath, resolveSecurity, type ResolvedSecurity, type SecurityOptions } from '../security.js';
+
+export interface McpServerOptions {
+  security?: SecurityOptions;
+}
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string };
+}
+
+export interface McpContext {
+  security: ResolvedSecurity;
+  getEngine: () => Promise<ONEXEngine>;
+}
+
+const TOOLS = [
+  {
+    name: 'onex_doctor',
+    description: 'Check Chromium binary availability, bundled Noto fonts, and Linux sandbox status.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'onex_render_pdf',
+    description: 'Render HTML or a permitted URL to an optimized PDF file or base64 buffer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        html: { type: 'string' },
+        url: { type: 'string' },
+        outputPath: { type: 'string' },
+        format: { type: 'string', enum: ['A3', 'A4', 'A5', 'Letter', 'Legal', 'Tabloid', '80mm', '58mm'] },
+        singlePage: { type: 'boolean' },
+        optimize: { type: 'string', enum: ['none', 'fast', 'balanced', 'maximum'] },
+      },
+    },
+  },
+  {
+    name: 'onex_inspect_pdf',
+    description: 'Inspect PDF metadata, page count, dimensions, embedded fonts, and images.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'onex_extract_text',
+    description: 'Extract text from each page of a PDF for content verification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'onex_optimize_pdf',
+    description: 'Recompress and deduplicate streams in an existing PDF file.',
+    inputSchema: {
+      type: 'object',
+      required: ['inputPath', 'outputPath'],
+      properties: {
+        inputPath: { type: 'string' },
+        outputPath: { type: 'string' },
+        level: { type: 'string', enum: ['none', 'fast', 'balanced', 'maximum'] },
+      },
+    },
+  },
+  {
+    name: 'onex_merge_pdfs',
+    description: 'Merge multiple PDF files with automatic font/image resource deduplication.',
+    inputSchema: {
+      type: 'object',
+      required: ['inputPaths', 'outputPath'],
+      properties: {
+        inputPaths: { type: 'array', items: { type: 'string' } },
+        outputPath: { type: 'string' },
+        title: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'onex_split_pdf',
+    description: 'Extract specific pages or ranges (e.g. "1-3,5") from a PDF.',
+    inputSchema: {
+      type: 'object',
+      required: ['inputPath', 'outputPath', 'pages'],
+      properties: {
+        inputPath: { type: 'string' },
+        outputPath: { type: 'string' },
+        pages: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'onex_watermark_pdf',
+    description: 'Overlay a diagonal or positioned text watermark onto a PDF.',
+    inputSchema: {
+      type: 'object',
+      required: ['inputPath', 'outputPath', 'text'],
+      properties: {
+        inputPath: { type: 'string' },
+        outputPath: { type: 'string' },
+        text: { type: 'string' },
+        opacity: { type: 'number' },
+        fontSize: { type: 'number' },
+        angle: { type: 'number' },
+        position: { type: 'string', enum: ['diagonal', 'center', 'top', 'bottom'] },
+      },
+    },
+  },
+];
+
+async function readConfinedInput(
+  args: Record<string, unknown>,
+  sec: ResolvedSecurity,
+  pathKey = 'filePath',
+): Promise<Buffer> {
+  if (typeof args.pdfBase64 === 'string' && args.pdfBase64.trim()) {
+    return Buffer.from(args.pdfBase64.trim(), 'base64');
+  }
+  const p = args[pathKey];
+  if (typeof p !== 'string' || !p.trim()) {
+    throw new Error(`Provide "${pathKey}" or "pdfBase64"`);
+  }
+  const abs = checkFilePath(p, sec, process.cwd());
+  return readFile(abs);
+}
+
+async function writeConfinedOutput(filePath: string, bytes: Buffer, sec: ResolvedSecurity): Promise<string> {
+  const abs = checkFilePath(filePath, sec, process.cwd());
+  await mkdir(dirname(abs), { recursive: true });
+  await writeFile(abs, bytes);
+  return abs;
+}
+
+async function executeTool(name: string, args: Record<string, unknown>, ctx: McpContext): Promise<unknown> {
+  switch (name) {
+    case 'onex_doctor':
+      return ONEX.doctor();
+
+    case 'onex_render_pdf': {
+      const eng = await ctx.getEngine();
+      const doc = await eng.createDocument();
+      try {
+        if (typeof args.url === 'string' && args.url.trim()) await doc.setURL(args.url);
+        else if (typeof args.html === 'string') await doc.setContent(args.html);
+        else throw new Error('Provide "html" or "url"');
+
+        const opts: RenderOptions = {
+          format: args.format as RenderOptions['format'],
+          singlePage: typeof args.singlePage === 'boolean' ? args.singlePage : undefined,
+          optimize: (args.optimize as OptimizationLevel) ?? 'balanced',
+        };
+        const bytes = await doc.toBuffer(opts);
+        if (typeof args.outputPath === 'string' && args.outputPath.trim()) {
+          const saved = await writeConfinedOutput(args.outputPath, bytes, ctx.security);
+          const insp = await doc.inspect();
+          return { savedPath: saved, byteLength: bytes.length, pageCount: insp.pageCount };
+        }
+        return { byteLength: bytes.length, pdfBase64: bytes.toString('base64') };
+      } finally {
+        await doc.close();
+      }
+    }
+
+    case 'onex_inspect_pdf': {
+      const buf = await readConfinedInput(args, ctx.security);
+      return inspectPdf(buf);
+    }
+
+    case 'onex_extract_text': {
+      const buf = await readConfinedInput(args, ctx.security);
+      return { pages: extractText(buf) };
+    }
+
+    case 'onex_optimize_pdf': {
+      const buf = await readConfinedInput(args, ctx.security, 'inputPath');
+      const level = (typeof args.level === 'string' ? args.level : 'balanced') as OptimizationLevel;
+      const { bytes, report } = optimizePdf(buf, { level });
+      const saved = await writeConfinedOutput(String(args.outputPath), bytes, ctx.security);
+      return { savedPath: saved, report };
+    }
+
+    case 'onex_merge_pdfs': {
+      if (!Array.isArray(args.inputPaths) || args.inputPaths.length === 0) {
+        throw new Error('Provide non-empty "inputPaths" array');
+      }
+      const inputs = await Promise.all(
+        args.inputPaths.map((p) => readFile(checkFilePath(String(p), ctx.security, process.cwd()))),
+      );
+      const res = mergePdfs(inputs, {
+        title: typeof args.title === 'string' ? args.title : undefined,
+      });
+      const saved = await writeConfinedOutput(String(args.outputPath), res.bytes, ctx.security);
+      return {
+        savedPath: saved,
+        pageCount: res.pageCount,
+        documentCount: res.documentCount,
+        duplicateStreamsRemoved: res.duplicateStreamsRemoved,
+      };
+    }
+
+    case 'onex_split_pdf': {
+      const buf = await readConfinedInput(args, ctx.security, 'inputPath');
+      const res = extractPages(buf, String(args.pages));
+      const saved = await writeConfinedOutput(String(args.outputPath), res.bytes, ctx.security);
+      return { savedPath: saved, pageCount: res.pageCount };
+    }
+
+    case 'onex_watermark_pdf': {
+      const buf = await readConfinedInput(args, ctx.security, 'inputPath');
+      const bytes = watermarkPdf(buf, {
+        text: String(args.text),
+        opacity: typeof args.opacity === 'number' ? args.opacity : undefined,
+        fontSize: typeof args.fontSize === 'number' ? args.fontSize : undefined,
+        angle: typeof args.angle === 'number' ? args.angle : undefined,
+        position: typeof args.position === 'string' ? (args.position as WatermarkOptions['position']) : undefined,
+      });
+      const saved = await writeConfinedOutput(String(args.outputPath), bytes, ctx.security);
+      return { savedPath: saved, byteLength: bytes.length };
+    }
+
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+export async function handleMcpRequest(req: JsonRpcRequest, ctx: McpContext): Promise<JsonRpcResponse | null> {
+  const id = req.id ?? null;
+
+  if (req.method === 'notifications/initialized') {
+    return null;
+  }
+
+  if (req.method === 'initialize') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'onex-pdf', version: VERSION },
+      },
+    };
+  }
+
+  if (req.method === 'ping') {
+    return { jsonrpc: '2.0', id, result: {} };
+  }
+
+  if (req.method === 'tools/list') {
+    return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+  }
+
+  if (req.method === 'tools/call') {
+    const params = req.params ?? {};
+    const toolName = String(params.name ?? '');
+    const toolArgs =
+      params.arguments && typeof params.arguments === 'object'
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+    try {
+      const output = await executeTool(toolName, toolArgs, ctx);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
+        },
+      };
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+        },
+      };
+    }
+  }
+
+  if (id === null) return null;
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32601, message: `Method not found: ${req.method}` },
+  };
+}
+
+export async function startMcpServer(opts: McpServerOptions = {}): Promise<void> {
+  const security = resolveSecurity(opts.security);
+  let engine: ONEXEngine | null = null;
+  let launching: Promise<ONEXEngine> | null = null;
+
+  const ctx: McpContext = {
+    security,
+    getEngine: async () => {
+      if (engine) return engine;
+      if (!launching) {
+        launching = ONEX.launch({ security: opts.security }).then((eng) => {
+          engine = eng;
+          return eng;
+        });
+      }
+      return launching;
+    },
+  };
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: JsonRpcRequest;
+    try {
+      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+    } catch {
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n',
+      );
+      continue;
+    }
+    const resp = await handleMcpRequest(parsed, ctx);
+    if (resp) {
+      process.stdout.write(JSON.stringify(resp) + '\n');
+    }
+  }
+
+  if (engine) {
+    await (engine as ONEXEngine).close();
+  }
+}
+
+export { resolve };

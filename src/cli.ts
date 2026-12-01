@@ -41,13 +41,20 @@ function usage(): string {
 
 Usage:
   onex render <input.html> <output.pdf> [--optimize none|fast|balanced|maximum]
-                                      [--format A4|A3|A5|Letter|Legal]
+                                      [--format A4|A3|A5|Letter|Legal|Tabloid|80mm|58mm]
                                       [--landscape] [--no-background] [--timeout <ms>]
                                       [--single-page]
   onex inspect <file.pdf>
   onex optimize <in.pdf> <out.pdf> [--level none|fast|balanced|maximum]
   onex validate <file.pdf>
+  onex merge <out.pdf> <in1.pdf> <in2.pdf> [...] [--title "..."]
+  onex split <in.pdf> <out.pdf> --pages <1-3,5>
+  onex watermark <in.pdf> <out.pdf> --text "PAID" [--opacity 0.18] [--angle 45]
+                                    [--font-size 48] [--position diagonal|center|top|bottom]
   onex fonts [<font-file>]
+  onex doctor [--json]
+  onex serve [--port 3000] [--host 127.0.0.1] [--api-key <key>]
+  onex mcp [--allow-file-access] [--file-access-root <dir>]
   onex version
 `;
 }
@@ -67,6 +74,33 @@ async function main(): Promise<number> {
       return EXIT_OK;
     }
 
+    case 'doctor': {
+      const { ONEX } = await import('./index.js');
+      const report = await ONEX.doctor();
+      if (flags.get('json') === true) {
+        process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+      } else {
+        const lines = [
+          `ONEX version:       ${report.version}`,
+          `Node.js:            ${report.nodeVersion} (${report.platform}/${report.arch})`,
+          `Chromium found:     ${report.chromiumFound ? 'yes' : 'NO'}`,
+          `Chromium path:      ${report.chromiumPath ?? 'not found'}`,
+          `Running as root:    ${report.isRoot}`,
+          ...(report.appArmorUsernsRestricted !== null
+            ? [`AppArmor userns:    ${report.appArmorUsernsRestricted ? 'restricted' : 'open'}`]
+            : []),
+          `Bundled fonts dir:  ${report.bundledFontsDir ?? 'missing'}`,
+          `Bundled fonts:      ${report.bundledFontsPresent.join(', ') || 'none'}`,
+        ];
+        if (report.warnings.length > 0) {
+          lines.push('Warnings:');
+          for (const w of report.warnings) lines.push(`  - ${w}`);
+        }
+        process.stdout.write(lines.join('\n') + '\n');
+      }
+      return report.ok ? EXIT_OK : EXIT_ERROR;
+    }
+
     case 'render': {
       if (positional.length < 2) {
         process.stderr.write('render requires <input.html> and <output.pdf>\n');
@@ -75,23 +109,23 @@ async function main(): Promise<number> {
       const [input, output] = positional;
       const { ONEXEngine } = await import('./index.js');
       const html = await readFile(resolve(input), 'utf8');
-      const engine = await ONEXEngine.launch({
-        security: { allowFileAccess: true, timeoutMs: Number(flags.get('timeout') ?? 30000) },
-      });
+      const optimizeLevel = (flags.get('optimize') as string) ?? 'balanced';
+      if (!['none', 'fast', 'balanced', 'maximum'].includes(optimizeLevel)) {
+        process.stderr.write(`Unknown optimize level: ${optimizeLevel}\n`);
+        return EXIT_USAGE;
+      }
+      const timeoutFlag = flags.get('timeout');
+      const timeoutMs = typeof timeoutFlag === 'string' ? Number(timeoutFlag) : undefined;
+      const engine = await ONEXEngine.launch({ security: timeoutMs ? { timeoutMs } : undefined });
       try {
         const doc = await engine.createDocument();
         await doc.setContent(html);
-        const optimizeLevel = (flags.get('optimize') as string) ?? 'balanced';
-        if (!['none', 'fast', 'balanced', 'maximum'].includes(optimizeLevel)) {
-          process.stderr.write(`Unknown optimize level: ${optimizeLevel}\n`);
-          return EXIT_USAGE;
-        }
-        await doc.save(output, {
+        await doc.save(resolve(output), {
           optimize: optimizeLevel as 'none' | 'fast' | 'balanced' | 'maximum',
           format: (flags.get('format') as 'A4') ?? 'A4',
           landscape: flags.get('landscape') === true,
           printBackground: flags.get('no-background') !== true,
-          singlePage: flags.get('single-page') === true,
+          singlePage: flags.get('single-page') === true ? true : undefined,
         });
         const report = await doc.inspect();
         const opt = report.optimization;
@@ -163,6 +197,64 @@ async function main(): Promise<number> {
       return EXIT_OK;
     }
 
+    case 'merge': {
+      if (positional.length < 2) {
+        process.stderr.write('merge requires <out.pdf> <in1.pdf> [<in2.pdf> ...]\n');
+        return EXIT_USAGE;
+      }
+      const [outFile, ...inFiles] = positional;
+      const { mergePdfs } = await import('./merge/index.js');
+      const inputs = await Promise.all(inFiles.map((f) => readFile(resolve(f))));
+      const title = typeof flags.get('title') === 'string' ? String(flags.get('title')) : undefined;
+      const res = mergePdfs(inputs, { title });
+      await writeFile(resolve(outFile), res.bytes);
+      process.stdout.write(
+        `merged ${res.documentCount} files -> ${outFile}: ${res.pageCount} pages, ${res.bytes.length} bytes ` +
+          `(dedup streams: ${res.duplicateStreamsRemoved}, objects: ${res.duplicateObjectsRemoved})\n`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'split': {
+      if (positional.length < 2) {
+        process.stderr.write('split requires <in.pdf> <out.pdf> --pages <1-3,5>\n');
+        return EXIT_USAGE;
+      }
+      const pages = flags.get('pages');
+      if (typeof pages !== 'string' || !pages.trim()) {
+        process.stderr.write('split requires --pages (e.g. --pages 1-3,5)\n');
+        return EXIT_USAGE;
+      }
+      const { extractPages } = await import('./merge/index.js');
+      const buf = await readFile(resolve(positional[0]));
+      const res = extractPages(buf, pages);
+      await writeFile(resolve(positional[1]), res.bytes);
+      process.stdout.write(`extracted ${res.pageCount} page(s) -> ${positional[1]} (${res.bytes.length} bytes)\n`);
+      return EXIT_OK;
+    }
+
+    case 'watermark': {
+      if (positional.length < 2) {
+        process.stderr.write('watermark requires <in.pdf> <out.pdf> --text "..."\n');
+        return EXIT_USAGE;
+      }
+      const text = flags.get('text');
+      if (typeof text !== 'string' || !text.trim()) {
+        process.stderr.write('watermark requires --text "..."\n');
+        return EXIT_USAGE;
+      }
+      const { watermarkPdf } = await import('./merge/index.js');
+      const buf = await readFile(resolve(positional[0]));
+      const opacity = typeof flags.get('opacity') === 'string' ? Number(flags.get('opacity')) : undefined;
+      const angle = typeof flags.get('angle') === 'string' ? Number(flags.get('angle')) : undefined;
+      const fontSize = typeof flags.get('font-size') === 'string' ? Number(flags.get('font-size')) : undefined;
+      const position = typeof flags.get('position') === 'string' ? (String(flags.get('position')) as 'diagonal') : undefined;
+      const out = watermarkPdf(buf, { text, opacity, angle, fontSize, position });
+      await writeFile(resolve(positional[1]), out);
+      process.stdout.write(`watermarked ${positional[0]} -> ${positional[1]} (${out.length} bytes)\n`);
+      return EXIT_OK;
+    }
+
     case 'validate': {
       if (positional.length < 1) {
         process.stderr.write('validate requires <file.pdf>\n');
@@ -201,16 +293,38 @@ async function main(): Promise<number> {
         }
         process.stdout.write(lines.join('\n') + '\n');
       } else {
-        const { FontManager } = await import('./fonts/index.js');
-        const fm = new FontManager();
         process.stdout.write(
           'No fonts registered. Register fonts in code:\n' +
             '  await engine.fonts.register("./my-font.ttf")\n' +
             'Inspect a font file directly:\n' +
             '  onex fonts ./my-font.ttf\n',
         );
-        void fm;
       }
+      return EXIT_OK;
+    }
+
+    case 'serve': {
+      const { startServer } = await import('./server/index.js');
+      const port = typeof flags.get('port') === 'string' ? Number(flags.get('port')) : Number(process.env.ONEX_PORT ?? 3000);
+      const host = typeof flags.get('host') === 'string' ? String(flags.get('host')) : process.env.ONEX_HOST ?? '127.0.0.1';
+      const apiKey = typeof flags.get('api-key') === 'string' ? String(flags.get('api-key')) : process.env.ONEX_API_KEY;
+      const srv = await startServer({ host, port, apiKey });
+      process.stdout.write(`ONEX HTTP microservice listening on http://${srv.host}:${srv.port}\n`);
+      await new Promise<void>((resolveStop) => {
+        const stop = () => {
+          void srv.close().then(resolveStop);
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
+      return EXIT_OK;
+    }
+
+    case 'mcp': {
+      const { startMcpServer } = await import('./mcp/index.js');
+      const allowFileAccess = flags.get('allow-file-access') === true;
+      const fileAccessRoot = typeof flags.get('file-access-root') === 'string' ? String(flags.get('file-access-root')) : undefined;
+      await startMcpServer({ security: { allowFileAccess, fileAccessRoot } });
       return EXIT_OK;
     }
 

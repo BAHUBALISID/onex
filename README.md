@@ -4,12 +4,12 @@
   <h1>ONEX — Universal Lightweight Multilingual PDF Engine</h1>
 
   <p>
-    <strong>Universal text support. Minimal output size. Reliable rendering. Lightweight developer experience.</strong>
+    <strong>Universal text support. Minimal output size. Reliable rendering. Production security by default.</strong>
   </p>
 
   <p>
     <a href="https://www.npmjs.com/package/onex-pdf"><img src="https://img.shields.io/npm/v/onex-pdf?color=2563eb&label=npm" alt="npm version" /></a>
-    <a href="https://github.com/BAHUBALISID/onex/pkgs/npm/onex-pdf"><img src="https://img.shields.io/badge/GitHub%20Packages-1.2.3-1f6feb" alt="GitHub Packages" /></a>
+    <a href="https://github.com/BAHUBALISID/onex/pkgs/npm/onex-pdf"><img src="https://img.shields.io/badge/GitHub%20Packages-1.3.0-1f6feb" alt="GitHub Packages" /></a>
     <a href="https://github.com/BAHUBALISID/onex/actions/workflows/ci.yml"><img src="https://github.com/BAHUBALISID/onex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen" alt="Node >= 18" />
@@ -18,8 +18,9 @@
   <p>
     <a href="#installation">Installation</a> ·
     <a href="#quick-start">Quick Start</a> ·
-    <a href="#live-page-interactive-api">Live-Page API</a> ·
-    <a href="#render--optimization-options">Options</a> ·
+    <a href="#1-line-puppeteer-drop-in-migration">Puppeteer Adapter</a> ·
+    <a href="#pdf-post-processing-pure-js">PDF Tools</a> ·
+    <a href="#http-microservice--mcp-server">Server &amp; MCP</a> ·
     <a href="./SECURITY.md">Security</a> ·
     <a href="./CHANGELOG.md">Changelog</a>
   </p>
@@ -27,13 +28,15 @@
 
 ---
 
-**ONEX** renders **any language** — Hindi, Arabic, Urdu, Chinese, Japanese, Korean, Thai, Hebrew, emoji, and 160+ Unicode scripts — into small, valid, searchable PDFs, then shrinks and verifies them with its own pure-TypeScript PDF pipeline.
+**ONEX** renders **any language** — Hindi, Arabic, Urdu, Chinese, Japanese, Korean, Thai, Hebrew, emoji, and 160+ Unicode scripts — into small, valid, searchable PDFs, then optimizes, merges, splits, watermarks, and verifies them with its own pure-TypeScript PDF pipeline.
 
 ```text
 "माँ — Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳"
 ```
 
-Renders with proper HarfBuzz shaping and extracts back **character-perfect**.
+<div align="center">
+  <img src="https://raw.githubusercontent.com/BAHUBALISID/onex/main/assets/invoice-preview.png" alt="ONEX Multilingual Invoice Render Preview" width="760" />
+</div>
 
 ---
 
@@ -43,11 +46,13 @@ Renders with proper HarfBuzz shaping and extracts back **character-perfect**.
 | --- | --- |
 | **Text shaping** | Chromium / HarfBuzz — Indic conjuncts, Arabic joining, and bidi rendered natively and verified |
 | **Unicode 16 pipeline** | Tables generated from official Unicode 16.0 UCD (scripts, grapheme clusters, emoji properties) |
-| **Smaller PDFs** | Custom optimizer: object-stream packing, stream deduplication, reachability pruning, and recompression (**~17–21% smaller**, text stays searchable) |
+| **Smaller PDFs** | Custom optimizer: object-stream packing, stream + resource deduplication, reachability pruning, and recompression (**~17–21% smaller**, text stays searchable) |
+| **Pure-JS PDF toolkit** | Collision-free `mergePdfs()` with cross-document dedup, `extractPages()`, `splitPdf()`, and `watermarkPdf()` |
+| **Drop-in migration** | `onex-pdf/puppeteer` adapter lets existing Puppeteer code switch with a 1-line import change |
+| **POS & Batch ready** | Native `80mm` / `58mm` thermal receipt presets + bounded parallel `engine.renderBatch()` |
+| **Server & AI tools** | Built-in `onex serve` HTTP microservice (+ `Dockerfile`), `onex mcp` stdio MCP server, and `onex doctor` |
 | **Zero browser bloat** | ~3 MB + bundled Noto fonts (~1.7 MB) with a single runtime dependency (`playwright-core`); uses your existing Chrome/Chromium |
-| **Font-less server ready** | Bundles Noto Sans Devanagari (400/700) + Noto Sans (400/700) in `dist/fonts/` as automatic `unicode-range` fallbacks |
-| **Fail-closed security** | `file://` off, private-network SSRF blocked, and unsafe Chromium flags refused by default |
-| **Text verification** | Built-in `extractText()` checks what actually got embedded (`ToUnicode` + `/ActualText`) |
+| **Fail-closed security** | `file://` off, private-network + IPv4-mapped IPv6 SSRF blocked, root-prefix containment, unsafe Chromium flags refused |
 
 ---
 
@@ -63,17 +68,19 @@ Also available on GitHub Packages as `@bahubalisid/onex-pdf`:
 npm install @bahubalisid/onex-pdf --registry=https://npm.pkg.github.com/
 ```
 
-### Browser setup
+### Browser setup & diagnostics
 
-**No browser is downloaded during `npm install`.** Point ONEX at any installed Chrome/Chromium:
+**No browser is downloaded during `npm install`.** Point ONEX at any Chrome/Chromium, or check your host environment in one command:
+
+```bash
+npx onex doctor
+```
 
 ```bash
 export ONEX_CHROME_PATH=/path/to/chrome
 # or install Playwright's Chromium binary once:
 npx playwright install chromium
 ```
-
-ONEX automatically checks `executablePath`, `ONEX_CHROME_PATH`, system Chrome/Chromium paths, `~/.cache/ms-playwright`, and `~/.cache/puppeteer`.
 
 ---
 
@@ -95,27 +102,69 @@ await doc.save("invoice.pdf");
 await engine.close();
 ```
 
-### Real-World Invoice (Async Data + Images + Hindi on a Font-less Server)
+### Thermal POS Receipt (`80mm` / `58mm`) & Batch Rendering
 
 ```ts
-const engine = await ONEX.launch();
-const doc = await engine.createDocument();
+// 80mm / 58mm automatically enable singlePage continuous height with 0 margins
+const receipt = await doc.toBuffer({ format: "80mm", optimize: "balanced" });
 
-await doc.setContent(billHtml);
-
-const buffer = await doc.toBuffer({
-  format: "A4",
-  optimize: "balanced",
-  waitForSelector: "#invoice",
-  waitForImages: true,
-  margins: 0,
-  emulateMedia: "screen",
-  singlePage: true,
-  maxImageDpi: 150,
-});
+// Bounded parallel batch rendering (clamped to security.maxConcurrency)
+const batch = await engine.renderBatch(
+  [
+    { html: "<h1>Bill #101</h1>", options: { format: "A4" } },
+    { html: "<h1>Bill #102</h1>", options: { format: "80mm" } },
+  ],
+  { concurrency: 4 },
+);
 ```
 
-> Hindi renders reliably even when `fc-list :lang=hi` is empty: ONEX injects bundled Noto Sans Devanagari + Noto Sans `unicode-range` `@font-face` fallbacks into computed font stacks automatically.
+---
+
+## 1-Line Puppeteer Drop-In Migration
+
+Switch existing Puppeteer PDF/screenshot workflows by changing just your import:
+
+```ts
+import puppeteer from "onex-pdf/puppeteer";
+
+const browser = await puppeteer.launch();
+const page = await browser.newPage();
+await page.setContent("<h1>नमस्ते ONEX</h1>");
+await page.pdf({
+  path: "invoice.pdf",
+  format: "A4",
+  printBackground: true,
+  optimize: "balanced",
+});
+await browser.close();
+```
+
+Supports `newPage()`, `goto()`, `setContent()`, `pdf()`, `screenshot()`, `click()`, `type()`, `fill()`, `evaluate()`, `$eval()`, `$$eval()`, `waitForSelector()`, `waitForFunction()`, `setViewport()`, `emulateMediaType()`, `cookies()`, `setExtraHTTPHeaders()`, and `exposeFunction()` — while preserving ONEX's fail-closed security defaults.
+
+---
+
+## PDF Post-Processing (Pure JS)
+
+Manipulate any PDF buffer without launching Chromium:
+
+```ts
+import { mergePdfs, extractPages, splitPdf, watermarkPdf } from "onex-pdf";
+
+// Merge PDFs with cross-document font/image stream deduplication
+const merged = mergePdfs([pdfA, pdfB], { title: "Monthly Invoices", deduplicateResources: true });
+
+// Stamp a diagonal or positioned watermark safely
+const stamped = watermarkPdf(merged.bytes, {
+  text: "PAID",
+  opacity: 0.2,
+  angle: 45,
+  position: "diagonal",
+});
+
+// Extract specific pages or split into chunks
+const summary = extractPages(stamped, "1,3-4");
+const parts = splitPdf(stamped, { chunkSize: 1 });
+```
 
 ---
 
@@ -126,7 +175,7 @@ Every `ONEXDocument` owns a persistent, isolated browser page that you can drive
 ```ts
 const doc = await engine.createDocument();
 
-await doc.setContentLive(invoiceHtml); // or await doc.goto(url)
+await doc.setContentLive(invoiceHtml);
 await doc.waitForSelector("#invoice");
 await doc.fill("#customer-note", "धन्यवाद!");
 await doc.click("#apply-discount");
@@ -137,13 +186,13 @@ const screenshot = await doc.screenshot({ type: "png", fullPage: true });
 ```
 
 <details>
-<summary><strong>Full Live-Page &amp; Core API Reference</strong></summary>
+<summary><strong>Full Engine, Document &amp; Live-Page API Reference</strong></summary>
 
-- **Engine**: `ONEX.launch()`, `engine.createDocument()`, `engine.getVersion()`, `engine.getCapabilities()`, `engine.fonts`, `ONEX.inspectFont()`, `engine.close()`
+- **Engine**: `ONEX.launch()`, `ONEX.doctor()`, `engine.createDocument()`, `engine.renderBatch()`, `engine.getVersion()`, `engine.getCapabilities()`, `engine.fonts`, `ONEX.inspectFont()`, `engine.close()`
 - **Document**: `setContent()`, `setHTML()`, `setURL()`, `setLanguage()`, `setMetadata()`, `setMargins()`, `setPageSize()`, `toBuffer()`, `pdf()`, `save()`, `inspect()`, `validate()`, `extractText()`, `close()`
 - **Navigation**: `goto()`, `setContentLive()`, `reload()`, `goBack()`, `goForward()`, `currentUrl()`, `bringToFront()`
 - **Input**: `click()`, `type()`, `fill()`, `focus()`, `hover()`, `select()`, `check()`, `uncheck()`, `press()`, `setInputFiles()`, `mouseMove()`, `mouseDown()`, `mouseUp()`, `mouseWheel()`, `scrollBy()`
-- **Queries & Waits**: `evaluate()`, `evalOnSelector()`, `content()`, `title()`, `textContent()`, `waitForSelector()`, `waitForFunction()`, `waitForNavigation()`, `waitForRequest()`, `waitForResponse()`
+- **Queries & Waits**: `evaluate()`, `evalOnSelector()`, `evalOnSelectorAll()`, `content()`, `title()`, `textContent()`, `waitForSelector()`, `waitForFunction()`, `waitForNavigation()`, `waitForRequest()`, `waitForResponse()`
 - **Capture & Emulation**: `screenshot()`, `addStyleTag()`, `addScriptTag()`, `setViewport()`, `setUserAgent()`, `emulate()`, `emulateMediaType()`, `setOffline()`
 - **Network & Diagnostics**: `setExtraHTTPHeaders()`, `setCookies()`, `cookies()`, `clearCookies()`, `authenticate()`, `blockUrls()`, `interceptRequests()`, `exposeFunction()`, `startConsoleCapture()`, `getConsoleCapture()`
 
@@ -153,13 +202,47 @@ const screenshot = await doc.screenshot({ type: "png", fullPage: true });
 
 ---
 
+## HTTP Microservice & MCP Server
+
+### Run as a Docker / HTTP Microservice
+
+```bash
+onex serve --port 3000 --host 127.0.0.1 --api-key "$ONEX_API_KEY"
+```
+
+Or via Docker (`Dockerfile` included):
+
+```bash
+docker build -t onex-server .
+docker run -p 3000:3000 -e ONEX_API_KEY=your-secret-key onex-server
+```
+
+Available endpoints:
+- `GET /health`
+- `POST /render` (`{ html | url, options?, language?, metadata? }` -> `application/pdf`)
+- `POST /optimize` (`{ pdfBase64, level? }` -> `application/pdf`)
+- `POST /inspect` (`{ pdfBase64 }` -> JSON report)
+- `POST /merge` (`{ pdfsBase64, title?, deduplicateResources? }` -> `application/pdf`)
+- `POST /split` (`{ pdfBase64, pages }` -> `application/pdf`)
+- `POST /watermark` (`{ pdfBase64, text, opacity?, fontSize?, angle?, position? }` -> `application/pdf`)
+
+### Run as an MCP Server (for AI Agents)
+
+```bash
+onex mcp
+```
+
+Exposes `onex_doctor`, `onex_render_pdf`, `onex_inspect_pdf`, `onex_extract_text`, `onex_optimize_pdf`, `onex_merge_pdfs`, `onex_split_pdf`, and `onex_watermark_pdf` over stdio JSON-RPC 2.0 with strict path confinement.
+
+---
+
 ## Render & Optimization Options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `format` | `"A4"` | `A3` \| `A4` \| `A5` \| `Letter` \| `Legal` \| `Tabloid` (or custom `size`) |
+| `format` | `"A4"` | `A3` \| `A4` \| `A5` \| `Letter` \| `Legal` \| `Tabloid` \| `80mm` \| `58mm` (or custom `size`) |
 | `margins` | `0` | Per-side CSS lengths (`"10mm"`, `"36pt"`, `"1in"`, `"96px"`) or points |
-| `singlePage` | `false` | Auto-height single page (clamped to PDF spec 14,400 pt) — long bills never split across pages |
+| `singlePage` | `false` (`true` for `80mm`/`58mm`) | Auto-height single page (clamped to PDF spec 14,400 pt) — long bills never split |
 | `optimize` | `"balanced"` | `none` · `fast` · `balanced` · `maximum` |
 | `waitUntil` | `"load"` | `load` · `domcontentloaded` · `networkidle` · `commit` |
 | `waitForSelector` | — | Wait for a DOM selector before rendering |
@@ -171,46 +254,24 @@ const screenshot = await doc.screenshot({ type: "png", fullPage: true });
 | `imageQuality` | `0.82` | JPEG quality (`0`–`1`) for re-encoded opaque images |
 | `fallbackFonts` | `true` | Auto-inject bundled Devanagari / Latin fallback fonts |
 
-### Custom Fonts
-
-```ts
-await engine.fonts.register("./fonts/NotoSansArabic-Regular.ttf");
-engine.fonts.setFallback(["Noto Sans Devanagari", "Noto Sans Arabic"]);
-const report = await ONEX.inspectFont("./fonts/custom.ttf");
-```
-
----
-
-## Security & Server Deployment
-
-ONEX defaults to a fail-closed security profile for untrusted HTML/URLs:
-
-```ts
-const engine = await ONEX.launch({
-  security: {
-    allowFileAccess: false,
-    allowedHosts: ["cdn.example.com"],
-    blockPrivateNetwork: true,
-    maxPages: 200,
-    timeoutMs: 15000,
-    maxConcurrency: 8,
-  },
-});
-```
-
-- **Ubuntu 23.10+ running as `root` (e.g., PM2 `uid=0`)?** Kernel `apparmor_restrict_unprivileged_userns=1` blocks unprivileged Chromium sandboxes. Prefer a non-root service user; if unavoidable on trusted inputs only, pass `allowInsecureSandboxForRoot: true`. See [SECURITY.md](./SECURITY.md) for details.
-
 ---
 
 ## CLI
 
 ```bash
 onex render invoice.html invoice.pdf --optimize balanced --format A4
+onex render receipt.html pos.pdf --format 80mm
 onex render longbill.html one.pdf --single-page
+onex merge combined.pdf a.pdf b.pdf --title "Invoices"
+onex split combined.pdf summary.pdf --pages 1-2,4
+onex watermark invoice.pdf paid.pdf --text "PAID" --opacity 0.2 --angle 45
 onex inspect invoice.pdf
 onex optimize big.pdf small.pdf --level maximum
 onex validate invoice.pdf
 onex fonts NotoSansTamil-Regular.ttf
+onex doctor --json
+onex serve --port 3000 --api-key "$ONEX_API_KEY"
+onex mcp
 onex version
 ```
 
@@ -220,16 +281,25 @@ onex version
 
 | Import | Purpose |
 | --- | --- |
-| `onex-pdf` | Core `ONEX` engine, `ONEXDocument`, live-page API, and PDF rendering |
+| `onex-pdf` | Core `ONEX` engine, `ONEXDocument`, `renderBatch()`, PDF tools, and `ONEX.doctor()` |
+| `onex-pdf/puppeteer` | 1-line drop-in Puppeteer compatibility adapter |
+| `onex-pdf/server` | Programmatic `startServer()` HTTP PDF microservice |
+| `onex-pdf/mcp` | Programmatic `startMcpServer()` stdio MCP server |
 | `onex-pdf/unicode` | Script detection, grapheme segmentation, and emoji analysis |
 | `onex-pdf/fonts` | Font inspection, coverage reporting, and fallback resolution |
-| `onex-pdf/optimize` | Stream recompression, deduplication, and object-stream packing |
+| `onex-pdf/optimize` | Stream recompression, resource deduplication, and object-stream packing |
 | `onex-pdf/inspect` | PDF inspection, structural validation, and `extractText()` |
-| `onex-pdf/merge` | Collision-free multi-PDF merging |
+| `onex-pdf/merge` | `mergePdfs()`, `extractPages()`, `splitPdf()`, and `watermarkPdf()` |
 
 ---
 
-## Performance Benchmarks
+## Security & Server Deployment
+
+ONEX defaults to a fail-closed security profile for untrusted HTML/URLs. See [SECURITY.md](./SECURITY.md) for SSRF rules, path confinement, HTTP microservice authentication, and Ubuntu AppArmor root guidance.
+
+---
+
+## Measured Performance
 
 Measured on a 2 vCPU sandbox:
 
@@ -239,14 +309,6 @@ Measured on a 2 vCPU sandbox:
 | Multilingual one-pager | 65 KB | 53 KB | **19.4%** |
 
 Cold browser render time is ~1 s per document; PDF parsing and optimization take ~10 ms.
-
----
-
-## Honest Limitations
-
-- **RTL extraction order:** PDF content streams store Arabic/Hebrew in visual order, so `extractText()` returns visual order (matching `pdftotext`). Use `normalizeForCompare()` for automated assertions.
-- **Color emoji:** Chromium embeds color emoji as Type3 glyph procedures — visual rendering is faithful and Unicode is preserved via `/ActualText`, though emoji fonts are not re-subset by ONEX.
-- **Single backend:** Currently Chromium via `playwright-core` (the backend interface is kept narrow for a future native renderer).
 
 ---
 

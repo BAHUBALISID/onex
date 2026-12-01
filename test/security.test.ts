@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { resolve, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   checkUrl,
   checkFilePath,
   checkInputSize,
+  isSubresourceUrlPermitted,
   resolveSecurity,
   SecurityError,
   DEFAULT_SECURITY,
@@ -28,9 +31,10 @@ describe('URL policy', () => {
   });
 
   it('rejects file:// by default', () => {
-    expect(() => checkUrl('file:///etc/passwd', sec)).toThrow(SecurityError);
+    const fileUrl = pathToFileURL(resolve('/etc/passwd')).href;
+    expect(() => checkUrl(fileUrl, sec)).toThrow(SecurityError);
     try {
-      checkUrl('file:///etc/passwd', sec);
+      checkUrl(fileUrl, sec);
     } catch (e) {
       expect((e as SecurityError).code).toBe('ONEX_FILE_ACCESS_DISABLED');
     }
@@ -42,18 +46,27 @@ describe('URL policy', () => {
     expect(() => checkUrl('javascript:alert(1)', sec)).toThrow(SecurityError);
   });
 
-  it('blocks private networks (SSRF)', () => {
+  it('blocks private networks including IPv4-mapped IPv6 (SSRF)', () => {
     for (const url of [
       'http://localhost/admin',
+      'http://sub.localhost/admin',
+      'http://internal.local/',
+      'http://metadata.internal/',
       'http://127.0.0.1/',
       'http://10.0.0.1/',
       'http://192.168.1.1/',
       'http://172.16.0.1/',
       'http://169.254.169.254/latest/meta-data',
+      'http://100.64.0.1/',
       'http://[::1]/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://[::ffff:169.254.169.254]/',
+      'http://[fe80::1]/',
+      'http://[fd00::1]/',
       'http://0.0.0.0/',
     ]) {
       expect(() => checkUrl(url, sec), url).toThrow(SecurityError);
+      expect(isSubresourceUrlPermitted(url, sec), url).toBe(false);
     }
   });
 
@@ -67,10 +80,18 @@ describe('URL policy', () => {
     expect(() => checkUrl('https://good.example/x', denySec)).not.toThrow();
   });
 
-  it('confines file:// to a root when configured', () => {
-    const sec2 = resolveSecurity({ allowFileAccess: true, fileAccessRoot: '/srv/docs' });
-    expect(() => checkUrl('file:///srv/docs/a.html', sec2)).not.toThrow();
-    expect(() => checkUrl('file:///etc/passwd', sec2)).toThrow(SecurityError);
+  it('confines file:// to a root without prefix-collision bypass', () => {
+    const root = resolve('/srv/docs');
+    const sec2 = resolveSecurity({ allowFileAccess: true, fileAccessRoot: root });
+    const inside = pathToFileURL(join(root, 'a.html')).href;
+    const siblingPrefix = pathToFileURL(resolve('/srv/docs-secret/secret.html')).href;
+    const outside = pathToFileURL(resolve('/etc/passwd')).href;
+
+    expect(() => checkUrl(inside, sec2)).not.toThrow();
+    expect(isSubresourceUrlPermitted(inside, sec2)).toBe(true);
+    expect(() => checkUrl(siblingPrefix, sec2)).toThrow(SecurityError);
+    expect(isSubresourceUrlPermitted(siblingPrefix, sec2)).toBe(false);
+    expect(() => checkUrl(outside, sec2)).toThrow(SecurityError);
   });
 
   it('rejects malformed URLs', () => {
@@ -80,15 +101,19 @@ describe('URL policy', () => {
 
 describe('path policy', () => {
   it('denies paths outside trusted roots when file access is off', () => {
+    const safeRoot = resolve('/tmp/safe');
     const sec = resolveSecurity({});
-    expect(() => checkFilePath('/etc/passwd', sec, '/tmp/safe')).toThrow(SecurityError);
-    expect(() => checkFilePath('../../etc/passwd', sec, '/tmp/safe')).toThrow(SecurityError);
-    expect(checkFilePath('/tmp/safe/font.ttf', sec, '/tmp/safe')).toBe('/tmp/safe/font.ttf');
+    expect(() => checkFilePath(resolve('/etc/passwd'), sec, safeRoot)).toThrow(SecurityError);
+    expect(() => checkFilePath('../../etc/passwd', sec, safeRoot)).toThrow(SecurityError);
+    expect(() => checkFilePath(resolve('/tmp/safe-other/font.ttf'), sec, safeRoot)).toThrow(SecurityError);
+    const valid = join(safeRoot, 'font.ttf');
+    expect(checkFilePath(valid, sec, safeRoot)).toBe(valid);
   });
 
   it('blocks traversal via ..', () => {
+    const safeRoot = resolve('/tmp/safe');
     const sec = resolveSecurity({});
-    expect(() => checkFilePath('/tmp/safe/../../../etc/passwd', sec, '/tmp/safe')).toThrow(SecurityError);
+    expect(() => checkFilePath(join(safeRoot, '..', '..', '..', 'etc', 'passwd'), sec, safeRoot)).toThrow(SecurityError);
   });
 });
 

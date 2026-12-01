@@ -31,6 +31,7 @@ export interface OptimizeReport {
   objectsBefore: number;
   objectsAfter: number;
   duplicateStreamsRemoved: number;
+  duplicateObjectsRemoved: number;
   streamsRecompressed: number;
   metadataStripped: boolean;
   level: OptimizationLevel;
@@ -43,7 +44,7 @@ const zlibLevels: Record<OptimizationLevel, number> = {
   maximum: 9,
 };
 
-function collectReachable(parsed: ParsedPdf): Set<number> {
+export function collectReachable(parsed: ParsedPdf): Set<number> {
   const reachable = new Set<number>();
   const visit = (obj: PdfObject | undefined, depth = 0): void => {
     if (depth > 100 || obj === undefined || obj === null) return;
@@ -68,27 +69,63 @@ function collectReachable(parsed: ParsedPdf): Set<number> {
   };
   visit(parsed.trailer.map.get('Root'));
   visit(parsed.trailer.map.get('Info'));
-  visit(parsed.trailer.map.get('Encrypt'));
   return reachable;
 }
 
 function objectKey(o: IndirectObject): string {
   if (isStream(o.object)) {
-    let data: Buffer;
+    let decoded: Buffer | null = null;
     try {
-      data = decodeStream(o.object.raw, o.object.dict);
+      decoded = decodeStream(o.object.raw, o.object.dict);
     } catch {
-      data = o.object.raw;
+      decoded = null;
     }
-    const type = o.object.dict.map.get('Type');
-    const subtype = o.object.dict.map.get('Subtype');
-    const h = createHash('sha256');
-    h.update(String(type && isName(type) ? type.name : ''));
-    h.update(String(subtype && isName(subtype) ? subtype.name : ''));
-    h.update(data);
-    return 's:' + h.digest('hex');
+    const bytes = decoded ?? o.object.raw;
+    const h = createHash('sha256').update(bytes).digest('hex');
+    const dictMap = new Map(o.object.dict.map);
+    dictMap.delete('Length');
+    if (decoded !== null) dictMap.delete('Filter');
+    return 's:' + h + ':' + serializeObject(dict(dictMap));
   }
   return 'o:' + serializeObject(o.object);
+}
+
+function rewriteRefs(obj: PdfObject, remap: Map<number, number>, depth = 0): PdfObject {
+  if (depth > 100) return obj;
+  if (isRef(obj)) {
+    const to = remap.get(obj.num);
+    return to !== undefined ? ref(to, 0) : obj;
+  }
+  if (isDict(obj)) {
+    const m = new Map<string, PdfObject>();
+    for (const [k, v] of obj.map) m.set(k, rewriteRefs(v, remap, depth + 1));
+    return dict(m);
+  }
+  if (isArray(obj)) return array(obj.items.map((v) => rewriteRefs(v, remap, depth + 1)));
+  if (isStream(obj)) {
+    const m = new Map<string, PdfObject>();
+    for (const [k, v] of obj.dict.map) m.set(k, rewriteRefs(v, remap, depth + 1));
+    return { ...obj, dict: dict(m) };
+  }
+  return obj;
+}
+
+function applyRemap(kept: Map<number, IndirectObject>, trailer: ParsedPdf['trailer'], remap: Map<number, number>): void {
+  if (remap.size === 0) return;
+  for (const [num, o] of kept) {
+    kept.set(num, { ...o, object: rewriteRefs(o.object, remap) });
+  }
+  const t = new Map<string, PdfObject>();
+  for (const [k, v] of trailer.map) t.set(k, rewriteRefs(v, remap));
+  trailer.map = t;
+}
+
+function isProtectedPageOrCatalog(obj: PdfObject): boolean {
+  if (!isDict(obj)) return false;
+  const t = obj.map.get('Type');
+  if (isName(t) && (t.name === 'Page' || t.name === 'Pages' || t.name === 'Catalog')) return true;
+  if (obj.map.has('Kids') && obj.map.has('Count')) return true;
+  return false;
 }
 
 export function optimizePdf(
@@ -113,48 +150,43 @@ export function optimizePdf(
   }
 
   let duplicateStreamsRemoved = 0;
+  let duplicateObjectsRemoved = 0;
 
   if (level === 'balanced' || level === 'maximum') {
     const streamKeys = new Map<string, number>();
-    const remap = new Map<number, number>();
+    const streamRemap = new Map<number, number>();
     for (const [num, o] of kept) {
       if (!isStream(o.object)) continue;
       const key = objectKey(o);
       const survivor = streamKeys.get(key);
       if (survivor !== undefined && survivor !== num) {
-        remap.set(num, survivor);
+        streamRemap.set(num, survivor);
         kept.delete(num);
         duplicateStreamsRemoved++;
       } else {
         streamKeys.set(key, num);
       }
     }
-    if (remap.size > 0) {
-      const rewriteRefs = (obj: PdfObject, depth = 0): PdfObject => {
-        if (depth > 100) return obj;
-        if (isRef(obj)) {
-          const to = remap.get(obj.num);
-          return to !== undefined ? ref(to, 0) : obj;
-        }
-        if (isDict(obj)) {
-          const m = new Map<string, PdfObject>();
-          for (const [k, v] of obj.map) m.set(k, rewriteRefs(v, depth + 1));
-          return dict(m);
-        }
-        if (isArray(obj)) return array(obj.items.map((v) => rewriteRefs(v, depth + 1)));
-        if (isStream(obj)) {
-          const m = new Map<string, PdfObject>();
-          for (const [k, v] of obj.dict.map) m.set(k, rewriteRefs(v, depth + 1));
-          return { ...obj, dict: dict(m) };
-        }
-        return obj;
-      };
+    applyRemap(kept, parsed.trailer, streamRemap);
+
+    for (let pass = 0; pass < 3; pass++) {
+      const objKeys = new Map<string, number>();
+      const objRemap = new Map<number, number>();
       for (const [num, o] of kept) {
-        kept.set(num, { ...o, object: rewriteRefs(o.object) });
+        if (o.object === null || isStream(o.object) || isProtectedPageOrCatalog(o.object)) continue;
+        if (!isDict(o.object) && !isArray(o.object)) continue;
+        const key = objectKey(o);
+        const survivor = objKeys.get(key);
+        if (survivor !== undefined && survivor !== num) {
+          objRemap.set(num, survivor);
+          kept.delete(num);
+          duplicateObjectsRemoved++;
+        } else {
+          objKeys.set(key, num);
+        }
       }
-      const t = new Map<string, PdfObject>();
-      for (const [k, v] of parsed.trailer.map) t.set(k, rewriteRefs(v));
-      parsed.trailer.map = t;
+      if (objRemap.size === 0) break;
+      applyRemap(kept, parsed.trailer, objRemap);
     }
   }
 
@@ -221,6 +253,7 @@ export function optimizePdf(
       objectsBefore,
       objectsAfter: kept.size,
       duplicateStreamsRemoved,
+      duplicateObjectsRemoved,
       streamsRecompressed,
       metadataStripped,
       level,

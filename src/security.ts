@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs';
-import { isAbsolute, resolve, dirname } from 'node:path';
+import { isAbsolute, resolve, relative, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 export interface SecurityOptions {
@@ -55,8 +55,8 @@ export function resolveSecurity(opts: SecurityOptions = {}): ResolvedSecurity {
     allowFileAccess: opts.allowFileAccess ?? DEFAULT_SECURITY.allowFileAccess,
     fileAccessRoot: opts.fileAccessRoot ? resolve(opts.fileAccessRoot) : null,
     allowedSchemes: opts.allowedSchemes ?? DEFAULT_SECURITY.allowedSchemes,
-    allowedHosts: opts.allowedHosts && opts.allowedHosts.length > 0 ? opts.allowedHosts : null,
-    blockedHosts: opts.blockedHosts ?? [],
+    allowedHosts: opts.allowedHosts && opts.allowedHosts.length > 0 ? opts.allowedHosts.map((h) => h.toLowerCase()) : null,
+    blockedHosts: (opts.blockedHosts ?? []).map((h) => h.toLowerCase()),
     blockPrivateNetwork: opts.blockPrivateNetwork ?? DEFAULT_SECURITY.blockPrivateNetwork,
     maxPages: opts.maxPages ?? DEFAULT_SECURITY.maxPages,
     maxInputBytes: opts.maxInputBytes ?? DEFAULT_SECURITY.maxInputBytes,
@@ -65,20 +65,48 @@ export function resolveSecurity(opts: SecurityOptions = {}): ResolvedSecurity {
   };
 }
 
-function isPrivateHost(hostname: string): boolean {
+function isPathInsideRoot(absTarget: string, absRoot: string): boolean {
+  const norm = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rel = relative(norm(resolve(absRoot)), norm(resolve(absTarget)));
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith('..' + '/') || rel.startsWith('..' + '\\')) return false;
+  if (isAbsolute(rel)) return false;
+  return true;
+}
+
+function isPrivateIpv4Octets(a: number, b: number): boolean {
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+export function isPrivateHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
   if (h === '0.0.0.0' || h === '::' || h === '::1') return true;
-  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (m) {
-    const a = parseInt(m[1], 10);
-    const b = parseInt(m[2], 10);
-    if (a === 10 || a === 127) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 0) return true;
+
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    return isPrivateIpv4Octets(parseInt(ipv4[1], 10), parseInt(ipv4[2], 10));
   }
+
+  const mappedDotted = h.match(/^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (mappedDotted) {
+    return isPrivateIpv4Octets(parseInt(mappedDotted[1], 10), parseInt(mappedDotted[2], 10));
+  }
+
+  const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const a = (hi >> 8) & 0xff;
+    const b = hi & 0xff;
+    return isPrivateIpv4Octets(a, b);
+  }
+
   if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
   return false;
 }
@@ -98,9 +126,14 @@ export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): 
       );
     }
     if (sec.fileAccessRoot) {
-      const p = fileURLToPath(parsed);
+      let p: string;
+      try {
+        p = fileURLToPath(parsed);
+      } catch {
+        throw new SecurityError(`Invalid file URL: ${url}`, 'ONEX_INVALID_URL');
+      }
       const root = resolve(sec.fileAccessRoot);
-      if (!p.startsWith(root + '/') && p !== root) {
+      if (!isPathInsideRoot(p, root)) {
         throw new SecurityError(
           `File access outside allowed root: ${p} (root: ${root})`,
           'ONEX_PATH_TRAVERSAL',
@@ -115,7 +148,7 @@ export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): 
       'ONEX_SCHEME_BLOCKED',
     );
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (sec.blockedHosts.includes(host)) {
     throw new SecurityError(`Host ${host} is blocked`, 'ONEX_HOST_BLOCKED');
   }
@@ -131,14 +164,23 @@ export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): 
   return parsed;
 }
 
+export function isSubresourceUrlPermitted(url: string, sec: ResolvedSecurity): boolean {
+  try {
+    if (url.startsWith('about:') || url.startsWith('data:') || url.startsWith('blob:')) return true;
+    checkUrl(url, sec, 'subresource');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function checkFilePath(path: string, sec: ResolvedSecurity, ...roots: string[]): string {
   const abs = resolve(path);
-  if (sec.allowFileAccess && (!sec.fileAccessRoot || abs.startsWith(resolve(sec.fileAccessRoot)))) {
+  if (sec.allowFileAccess && (!sec.fileAccessRoot || isPathInsideRoot(abs, sec.fileAccessRoot))) {
     return abs;
   }
   for (const root of roots) {
-    const r = resolve(root);
-    if (abs === r || abs.startsWith(r + '/')) return abs;
+    if (isPathInsideRoot(abs, root)) return abs;
   }
   throw new SecurityError(
     `File access denied: ${abs} (not within trusted roots and file access is disabled)`,
@@ -151,7 +193,7 @@ export function checkInputSize(bytes: number, sec: ResolvedSecurity): void {
     throw new SecurityError(
       `Input too large: ${bytes} bytes (limit ${sec.maxInputBytes})`,
       'ONEX_INPUT_TOO_LARGE',
-  );
+    );
   }
 }
 

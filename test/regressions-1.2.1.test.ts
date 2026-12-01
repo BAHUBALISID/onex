@@ -1,7 +1,7 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { ONEX, ONEXEngine } from '../src/index.js';
-import { validatePdf, inspectPdf } from '../src/inspect/index.js';
+import { validatePdf, inspectPdf, normalizeForCompare } from '../src/inspect/index.js';
 import { parsePdf, decodeStream } from '../src/pdf/parser.js';
 import { isDict, isName, isRef, isStream, type ParsedPdf, type PdfObject } from '../src/pdf/objects.js';
 
@@ -194,7 +194,7 @@ describe('1.2.1 regressions', () => {
       expect(mediabox.width).toBeGreaterThanOrEqual(590);
 
       const text = (await doc.extractText()).join(' ');
-      expect(text).toContain('Item 40');
+      expect(normalizeForCompare(text)).toContain('Item40');
       await doc.close();
     },
     90000,
