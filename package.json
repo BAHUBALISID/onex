@@ -1,5 +1,5 @@
 {
-  "name": "@bahubalisid/onex-pdf",
+  "name": "onex-pdf",
   "version": "1.0.1",
   "description": "Universal lightweight multilingual PDF engine \u2014 Chromium rendering, Unicode 16 pipeline, font subsetting, and size optimization.",
   "type": "module",
@@ -89,8 +89,5 @@
   "bugs": {
     "url": "https://github.com/BAHUBALISID/onex/issues"
   },
-  "homepage": "https://github.com/BAHUBALISID/onex#readme",
-  "publishConfig": {
-    "registry": "https://npm.pkg.github.com/"
-  }
+  "homepage": "https://github.com/BAHUBALISID/onex#readme"
 }

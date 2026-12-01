@@ -62,7 +62,6 @@ class FontManager {
   fallback = [];
   cache = /* @__PURE__ */ new Map();
   buffers = /* @__PURE__ */ new Map();
-  /** Register a font from a file path or Buffer. */
   async register(input, opts) {
     let buf;
     let source;
@@ -109,7 +108,6 @@ class FontManager {
     this.cache.set(hash, reg);
     return reg;
   }
-  /** Remove a font by id. Returns true when it was present. */
   unregister(id) {
     const reg = this.fonts.get(id);
     if (!reg) return false;
@@ -127,7 +125,6 @@ class FontManager {
   list() {
     return [...this.fonts.values()];
   }
-  /** Raw font file bytes for a registered font id (for @font-face injection). */
   fontBytes(id) {
     const reg = this.fonts.get(id);
     if (!reg) return void 0;
@@ -142,26 +139,19 @@ class FontManager {
       return void 0;
     }
   }
-  /** Look up a registered font by id. */
   get(id) {
     return this.fonts.get(id);
   }
-  /** Find fonts whose family name matches (case-insensitive, substring). */
   findByFamily(family) {
     const key = family.toLowerCase();
     return this.list().filter((f) => f.family.toLowerCase().includes(key));
   }
-  /** Configure fallback priority (ordered family names). */
   setFallback(families) {
     this.fallback = [...families];
   }
-  /** Current fallback chain. */
   getFallback() {
     return [...this.fallback];
   }
-  /**
-   * Compute per-script coverage of a font against a text sample.
-   */
   coverage(fontId, text) {
     const reg = this.fonts.get(fontId);
     if (!reg) throw new Error(`Font not registered: ${fontId}`);
@@ -174,9 +164,6 @@ class FontManager {
     }
     return { covered, missing: missing.size, missingCodePoints: [...missing].sort((a, b) => a - b) };
   }
-  /**
-   * Build a coverage report for one registered font.
-   */
   report(fontId) {
     const reg = this.fonts.get(fontId);
     if (!reg) throw new Error(`Font not registered: ${fontId}`);
@@ -194,11 +181,6 @@ class FontManager {
       colorSupport: reg.colorTables
     };
   }
-  /**
-   * Resolve the fallback font for a script that the primary font cannot cover.
-   * Tries the user's fallback chain (by family), then any registered font
-   * whose cmap covers the missing code points.
-   */
   resolveFallback(primaryFamily, missingCps) {
     if (missingCps.length === 0) return null;
     for (const fam of this.fallback) {
@@ -214,9 +196,6 @@ class FontManager {
     }
     return null;
   }
-  /**
-   * Inspect a font file without registering it (the `ONEX.inspectFont` API).
-   */
   async inspectFontFile(pathOrBuffer) {
     const reg = await this.register(pathOrBuffer);
     return this.buildInspectionReport(reg);

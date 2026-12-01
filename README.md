@@ -12,12 +12,13 @@ renders with correct shaping, and extracts back **character-perfect**.
 ## Install
 
 ```bash
-# GitHub Packages (this repository)
-npm install @bahubalisid/onex-pdf --registry=https://npm.pkg.github.com/
+npm install onex-pdf
+```
 
-# or in .npmrc:
-#   @bahubalisid:registry=https://npm.pkg.github.com/
-#   //npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+Also available on GitHub Packages as `@bahubalisid/onex-pdf`:
+
+```bash
+npm install @bahubalisid/onex-pdf --registry=https://npm.pkg.github.com/
 ```
 
 **No browser is downloaded at install.** Point ONEX at any Chromium:
@@ -30,7 +31,7 @@ npx playwright install chromium                 # one convenient way to get one
 ## Quick start
 
 ```ts
-import { ONEX } from "@bahubalisid/onex-pdf";
+import { ONEX } from "onex-pdf";
 
 const engine = await ONEX.launch({ backend: "chromium" });
 const doc = await engine.createDocument();
@@ -101,7 +102,7 @@ onex version
 
 ## Modules
 
-`@bahubalisid/onex-pdf` (engine) · `@bahubalisid/onex-pdf/unicode` (script + grapheme + emoji analysis) · `@bahubalisid/onex-pdf/fonts` (parsing, coverage, fallback) · `@bahubalisid/onex-pdf/optimize` · `@bahubalisid/onex-pdf/inspect` · `@bahubalisid/onex-pdf/merge`
+`onex-pdf` (engine) · `onex-pdf/unicode` (script + grapheme + emoji analysis) · `onex-pdf/fonts` (parsing, coverage, fallback) · `onex-pdf/optimize` · `onex-pdf/inspect` · `onex-pdf/merge`
 
 ## Measured performance (this repo's sandbox, 2 vCPU)
 
