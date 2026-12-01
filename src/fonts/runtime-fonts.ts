@@ -74,9 +74,20 @@ const DEVANAGARI_RE = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF]/;
 
 /** Locate dist/fonts relative to this module, robust to bundling. */
 function fontsDir(): string {
+  // CJS bundles: __dirname is a plain path here (import.meta.url is shimmed
+  // to __filename by esbuild, and fileURLToPath(__filename) throws
+  // ERR_INVALID_URL because __filename is not a file:// URL), so prefer it.
+  const here =
+    typeof __dirname !== 'undefined'
+      ? __dirname
+      : dirname(fileURLToPath(import.meta.url));
   // ESM layout: dist/esm/fonts/runtime-fonts.js -> dist/fonts/
-  const here = dirname(fileURLToPath(import.meta.url));
-  for (const cand of [join(here, '..', '..', 'fonts'), join(here, '..', 'fonts'), join(here, 'fonts')]) {
+  // CJS layout: dist/cjs/<name>.cjs -> dist/fonts/
+  for (const cand of [
+    join(here, '..', '..', 'fonts'),
+    join(here, '..', 'fonts'),
+    join(here, 'fonts'),
+  ]) {
     if (existsSync(cand)) return cand;
   }
   return join(here, '..', 'fonts');
@@ -158,17 +169,23 @@ export function buildFallbackStackScript(): string {
     if (stack.indexOf(FALLBACKS) !== -1) return;
     node.style.fontFamily = stack + ', ' + FALLBACKS + ', ' + LATIN;
   }
-  var els = document.querySelectorAll('*');
-  for (var i = 0; i < els.length; i++) {
-    if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+  function applyTree(root) {
+    if (root.tagName === 'SCRIPT' || root.tagName === 'STYLE') return;
+    apply(root);
+    // Inserted subtrees (innerHTML of a fetched invoice) carry their own
+    // descendants; alias those too, not just the root element.
+    var els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+    }
   }
+  applyTree(document.body || document.documentElement);
   var mo = new MutationObserver(function (muts) {
     for (var m = 0; m < muts.length; m++) {
       for (var n = 0; n < muts[m].addedNodes.length; n++) {
         var node = muts[m].addedNodes[n];
         if (node.nodeType !== 1) continue;
-        if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE') continue;
-        apply(node);
+        applyTree(node);
       }
     }
   });

@@ -455,7 +455,11 @@ class ONEXEngine {
         await page.waitForSelector(opts.waitForSelector, { timeout });
       }
       const html = doc.getHtml() ?? "";
-      const wantFallback = opts.fallbackFonts !== false && opts.injectFonts !== false && needsDevanagariFallback(html);
+      let wantFallback = opts.fallbackFonts !== false && opts.injectFonts !== false && needsDevanagariFallback(html);
+      if (!wantFallback && opts.fallbackFonts !== false && opts.injectFonts !== false) {
+        const liveText = await page.evaluate(() => document.body?.innerText ?? "");
+        wantFallback = needsDevanagariFallback(liveText);
+      }
       if (opts.injectFonts !== false || wantFallback) {
         const registered = this.fonts.list().map((f) => ({
           family: f.family,
@@ -497,37 +501,52 @@ class ONEXEngine {
       if (maxDpi > 0) {
         await page.evaluate(
           async ({ dpi, q }) => {
-            const cmPerPx = 96 / 2.54 / dpi;
             const jobs = [];
             for (const img of Array.from(document.images)) {
               const w = img.naturalWidth;
               const h = img.naturalHeight;
               if (!w || !h) continue;
               const rect = img.getBoundingClientRect();
-              const maxW = Math.ceil(Math.max(rect.width, 1) * (dpi / 96) * 1.25);
-              const maxH = Math.ceil(Math.max(rect.height, 1) * (dpi / 96) * 1.25);
+              if (rect.width < 1 || rect.height < 1) continue;
+              const maxW = Math.ceil(rect.width * (dpi / 96) * 1.25);
+              const maxH = Math.ceil(rect.height * (dpi / 96) * 1.25);
               if (w <= maxW && h <= maxH) continue;
               const scale = Math.min(maxW / w, maxH / h);
               const isPng = (img.currentSrc || img.src || "").includes("image/png") || img.src.startsWith("data:image/png");
               jobs.push(
-                new Promise((res) => {
-                  const c = document.createElement("canvas");
-                  c.width = Math.max(1, Math.round(w * scale));
-                  c.height = Math.max(1, Math.round(h * scale));
-                  const ctx = c.getContext("2d");
-                  if (!ctx) return res();
-                  ctx.drawImage(img, 0, 0, c.width, c.height);
-                  const type = isPng ? "image/png" : "image/jpeg";
-                  const url2 = c.toDataURL(type, type === "image/jpeg" ? q : void 0);
-                  img.src = url2;
-                  res();
-                })
+                (async () => {
+                  try {
+                    const c = document.createElement("canvas");
+                    c.width = Math.max(1, Math.round(w * scale));
+                    c.height = Math.max(1, Math.round(h * scale));
+                    const ctx = c.getContext("2d");
+                    if (!ctx) return;
+                    ctx.drawImage(img, 0, 0, c.width, c.height);
+                    const type = isPng ? "image/png" : "image/jpeg";
+                    const url2 = c.toDataURL(type, type === "image/jpeg" ? q : void 0);
+                    img.src = url2;
+                    if (typeof img.decode === "function") {
+                      await img.decode().catch(() => void 0);
+                    }
+                  } catch {
+                  }
+                })()
               );
             }
             await Promise.all(jobs);
           },
           { dpi: maxDpi, q: quality }
         );
+      }
+      if (!wantFallback && opts.fallbackFonts !== false && opts.injectFonts !== false) {
+        const lateText = await page.evaluate(() => document.body?.innerText ?? "");
+        if (needsDevanagariFallback(lateText)) {
+          const css = buildFontInjectionCss([], { devanagariFallback: true });
+          if (css) {
+            await page.addStyleTag({ content: css });
+            await page.evaluate(buildFallbackStackScript());
+          }
+        }
       }
       await page.evaluate(() => document.fonts?.ready);
       if (opts.extraWaitMs && opts.extraWaitMs > 0) {

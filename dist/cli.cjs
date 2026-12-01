@@ -842,8 +842,12 @@ var init_manager = __esm({
 
 // src/fonts/runtime-fonts.ts
 function fontsDir() {
-  const here = (0, import_node_path2.dirname)((0, import_node_url.fileURLToPath)(__filename));
-  for (const cand of [(0, import_node_path2.join)(here, "..", "..", "fonts"), (0, import_node_path2.join)(here, "..", "fonts"), (0, import_node_path2.join)(here, "fonts")]) {
+  const here = typeof __dirname !== "undefined" ? __dirname : (0, import_node_path2.dirname)((0, import_node_url.fileURLToPath)(__filename));
+  for (const cand of [
+    (0, import_node_path2.join)(here, "..", "..", "fonts"),
+    (0, import_node_path2.join)(here, "..", "fonts"),
+    (0, import_node_path2.join)(here, "fonts")
+  ]) {
     if ((0, import_node_fs2.existsSync)(cand)) return cand;
   }
   return (0, import_node_path2.join)(here, "..", "fonts");
@@ -889,17 +893,23 @@ function buildFallbackStackScript() {
     if (stack.indexOf(FALLBACKS) !== -1) return;
     node.style.fontFamily = stack + ', ' + FALLBACKS + ', ' + LATIN;
   }
-  var els = document.querySelectorAll('*');
-  for (var i = 0; i < els.length; i++) {
-    if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+  function applyTree(root) {
+    if (root.tagName === 'SCRIPT' || root.tagName === 'STYLE') return;
+    apply(root);
+    // Inserted subtrees (innerHTML of a fetched invoice) carry their own
+    // descendants; alias those too, not just the root element.
+    var els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+    }
   }
+  applyTree(document.body || document.documentElement);
   var mo = new MutationObserver(function (muts) {
     for (var m = 0; m < muts.length; m++) {
       for (var n = 0; n < muts[m].addedNodes.length; n++) {
         var node = muts[m].addedNodes[n];
         if (node.nodeType !== 1) continue;
-        if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE') continue;
-        apply(node);
+        applyTree(node);
       }
     }
   });
@@ -3665,7 +3675,11 @@ var init_src = __esm({
             await page.waitForSelector(opts.waitForSelector, { timeout });
           }
           const html = doc.getHtml() ?? "";
-          const wantFallback = opts.fallbackFonts !== false && opts.injectFonts !== false && needsDevanagariFallback(html);
+          let wantFallback = opts.fallbackFonts !== false && opts.injectFonts !== false && needsDevanagariFallback(html);
+          if (!wantFallback && opts.fallbackFonts !== false && opts.injectFonts !== false) {
+            const liveText = await page.evaluate(() => document.body?.innerText ?? "");
+            wantFallback = needsDevanagariFallback(liveText);
+          }
           if (opts.injectFonts !== false || wantFallback) {
             const registered = this.fonts.list().map((f) => ({
               family: f.family,
@@ -3707,37 +3721,52 @@ var init_src = __esm({
           if (maxDpi > 0) {
             await page.evaluate(
               async ({ dpi, q }) => {
-                const cmPerPx = 96 / 2.54 / dpi;
                 const jobs = [];
                 for (const img of Array.from(document.images)) {
                   const w = img.naturalWidth;
                   const h = img.naturalHeight;
                   if (!w || !h) continue;
                   const rect = img.getBoundingClientRect();
-                  const maxW = Math.ceil(Math.max(rect.width, 1) * (dpi / 96) * 1.25);
-                  const maxH = Math.ceil(Math.max(rect.height, 1) * (dpi / 96) * 1.25);
+                  if (rect.width < 1 || rect.height < 1) continue;
+                  const maxW = Math.ceil(rect.width * (dpi / 96) * 1.25);
+                  const maxH = Math.ceil(rect.height * (dpi / 96) * 1.25);
                   if (w <= maxW && h <= maxH) continue;
                   const scale = Math.min(maxW / w, maxH / h);
                   const isPng = (img.currentSrc || img.src || "").includes("image/png") || img.src.startsWith("data:image/png");
                   jobs.push(
-                    new Promise((res) => {
-                      const c = document.createElement("canvas");
-                      c.width = Math.max(1, Math.round(w * scale));
-                      c.height = Math.max(1, Math.round(h * scale));
-                      const ctx = c.getContext("2d");
-                      if (!ctx) return res();
-                      ctx.drawImage(img, 0, 0, c.width, c.height);
-                      const type = isPng ? "image/png" : "image/jpeg";
-                      const url2 = c.toDataURL(type, type === "image/jpeg" ? q : void 0);
-                      img.src = url2;
-                      res();
-                    })
+                    (async () => {
+                      try {
+                        const c = document.createElement("canvas");
+                        c.width = Math.max(1, Math.round(w * scale));
+                        c.height = Math.max(1, Math.round(h * scale));
+                        const ctx = c.getContext("2d");
+                        if (!ctx) return;
+                        ctx.drawImage(img, 0, 0, c.width, c.height);
+                        const type = isPng ? "image/png" : "image/jpeg";
+                        const url2 = c.toDataURL(type, type === "image/jpeg" ? q : void 0);
+                        img.src = url2;
+                        if (typeof img.decode === "function") {
+                          await img.decode().catch(() => void 0);
+                        }
+                      } catch {
+                      }
+                    })()
                   );
                 }
                 await Promise.all(jobs);
               },
               { dpi: maxDpi, q: quality }
             );
+          }
+          if (!wantFallback && opts.fallbackFonts !== false && opts.injectFonts !== false) {
+            const lateText = await page.evaluate(() => document.body?.innerText ?? "");
+            if (needsDevanagariFallback(lateText)) {
+              const css = buildFontInjectionCss([], { devanagariFallback: true });
+              if (css) {
+                await page.addStyleTag({ content: css });
+                await page.evaluate(buildFallbackStackScript());
+              }
+            }
           }
           await page.evaluate(() => document.fonts?.ready);
           if (opts.extraWaitMs && opts.extraWaitMs > 0) {

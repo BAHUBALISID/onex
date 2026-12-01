@@ -665,11 +665,17 @@ export class ONEXEngine {
 
       // Inject fonts after the DOM settled: font parsing is async, and the
       // computed-stack aliasing pass needs the real content in place.
+      // For setURL() documents the source HTML is unknown — decide from the
+      // LIVE DOM text so JS-fetched Hindi still triggers the fallback.
       const html = doc.getHtml() ?? '';
-      const wantFallback =
+      let wantFallback =
         opts.fallbackFonts !== false &&
         (opts.injectFonts !== false) &&
         needsDevanagariFallback(html);
+      if (!wantFallback && opts.fallbackFonts !== false && opts.injectFonts !== false) {
+        const liveText = await page.evaluate(() => document.body?.innerText ?? '');
+        wantFallback = needsDevanagariFallback(liveText);
+      }
       if (opts.injectFonts !== false || wantFallback) {
         const registered = this.fonts.list().map((f) => ({
           family: f.family,
@@ -716,45 +722,72 @@ export class ONEXEngine {
       // Re-encode oversized raster images before the snapshot. Invoice photos
       // (storefront logos, signatures) are often 3000px camera JPEGs that
       // bloat the PDF; Chromium re-rasterizes them at page scale anyway.
+      // Each image is re-encoded independently: cross-origin images without
+      // CORS taint the canvas (toDataURL throws SecurityError) and are
+      // skipped so one external QR cannot fail the whole render.
       const maxDpi = opts.maxImageDpi ?? 200;
       const quality = opts.imageQuality ?? 0.82;
       if (maxDpi > 0) {
         await page.evaluate(
           async ({ dpi, q }) => {
-            const cmPerPx = 96 / 2.54 / dpi; // CSS px per cm at the target DPI
             const jobs: Promise<void>[] = [];
             for (const img of Array.from(document.images)) {
               const w = img.naturalWidth;
               const h = img.naturalHeight;
               if (!w || !h) continue;
+              // Zero-area images (display:none sections, print-only tricks)
+              // have no rendered size to target — leave them alone.
               const rect = img.getBoundingClientRect();
+              if (rect.width < 1 || rect.height < 1) continue;
               // Rendered size in CSS px at 96dpi; cap the source resolution.
-              const maxW = Math.ceil(Math.max(rect.width, 1) * (dpi / 96) * 1.25);
-              const maxH = Math.ceil(Math.max(rect.height, 1) * (dpi / 96) * 1.25);
+              const maxW = Math.ceil(rect.width * (dpi / 96) * 1.25);
+              const maxH = Math.ceil(rect.height * (dpi / 96) * 1.25);
               if (w <= maxW && h <= maxH) continue;
               const scale = Math.min(maxW / w, maxH / h);
               const isPng = (img.currentSrc || img.src || '').includes('image/png') || img.src.startsWith('data:image/png');
               jobs.push(
-                new Promise<void>((res) => {
-                  const c = document.createElement('canvas');
-                  c.width = Math.max(1, Math.round(w * scale));
-                  c.height = Math.max(1, Math.round(h * scale));
-                  const ctx = c.getContext('2d');
-                  if (!ctx) return res();
-                  ctx.drawImage(img, 0, 0, c.width, c.height);
-                  // PNG with transparency stays PNG; everything else becomes JPEG.
-                  const type = isPng ? 'image/png' : 'image/jpeg';
-                  const url = c.toDataURL(type, type === 'image/jpeg' ? q : undefined);
-                  img.src = url;
-                  res();
-                }),
+                (async () => {
+                  try {
+                    const c = document.createElement('canvas');
+                    c.width = Math.max(1, Math.round(w * scale));
+                    c.height = Math.max(1, Math.round(h * scale));
+                    const ctx = c.getContext('2d');
+                    if (!ctx) return;
+                    ctx.drawImage(img, 0, 0, c.width, c.height);
+                    // PNG with transparency stays PNG; everything else becomes JPEG.
+                    const type = isPng ? 'image/png' : 'image/jpeg';
+                    const url = c.toDataURL(type, type === 'image/jpeg' ? q : undefined);
+                    img.src = url;
+                    // Wait until the swapped src is actually decoded so the
+                    // PDF snapshot cannot capture a mid-swap blank frame.
+                    if (typeof img.decode === 'function') {
+                      await img.decode().catch(() => undefined);
+                    }
+                  } catch {
+                    // Cross-origin (tainted canvas) or decode failure: keep
+                    // the original image untouched.
+                  }
+                })(),
               );
             }
             await Promise.all(jobs);
-            void cmPerPx;
           },
           { dpi: maxDpi, q: quality },
         );
+      }
+
+      // Late-arriving Devanagari (async fetch after fonts were injected for
+      // a Latin-only DOM) still needs the fallback: re-check before the
+      // snapshot and inject now if the live text grew Devanagari.
+      if (!wantFallback && opts.fallbackFonts !== false && opts.injectFonts !== false) {
+        const lateText = await page.evaluate(() => document.body?.innerText ?? '');
+        if (needsDevanagariFallback(lateText)) {
+          const css = buildFontInjectionCss([], { devanagariFallback: true });
+          if (css) {
+            await page.addStyleTag({ content: css });
+            await page.evaluate(buildFallbackStackScript());
+          }
+        }
       }
 
       // Fonts parse asynchronously; the PDF snapshot must wait for them.

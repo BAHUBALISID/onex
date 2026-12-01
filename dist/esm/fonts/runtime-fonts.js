@@ -34,8 +34,12 @@ const BUNDLED_FONTS = [
 ];
 const DEVANAGARI_RE = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF]/;
 function fontsDir() {
-  const here = dirname(fileURLToPath(import.meta.url));
-  for (const cand of [join(here, "..", "..", "fonts"), join(here, "..", "fonts"), join(here, "fonts")]) {
+  const here = typeof __dirname !== "undefined" ? __dirname : dirname(fileURLToPath(import.meta.url));
+  for (const cand of [
+    join(here, "..", "..", "fonts"),
+    join(here, "..", "fonts"),
+    join(here, "fonts")
+  ]) {
     if (existsSync(cand)) return cand;
   }
   return join(here, "..", "fonts");
@@ -82,17 +86,23 @@ function buildFallbackStackScript() {
     if (stack.indexOf(FALLBACKS) !== -1) return;
     node.style.fontFamily = stack + ', ' + FALLBACKS + ', ' + LATIN;
   }
-  var els = document.querySelectorAll('*');
-  for (var i = 0; i < els.length; i++) {
-    if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+  function applyTree(root) {
+    if (root.tagName === 'SCRIPT' || root.tagName === 'STYLE') return;
+    apply(root);
+    // Inserted subtrees (innerHTML of a fetched invoice) carry their own
+    // descendants; alias those too, not just the root element.
+    var els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+    }
   }
+  applyTree(document.body || document.documentElement);
   var mo = new MutationObserver(function (muts) {
     for (var m = 0; m < muts.length; m++) {
       for (var n = 0; n < muts[m].addedNodes.length; n++) {
         var node = muts[m].addedNodes[n];
         if (node.nodeType !== 1) continue;
-        if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE') continue;
-        apply(node);
+        applyTree(node);
       }
     }
   });

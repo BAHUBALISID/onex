@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.1.1 (2026-12-01)
+
+Deployment fixes for the ojaskarigar path (CommonJS backend + `setURL` +
+external QR images). Suite 89/89.
+
+- **Fixed bundled Hindi fonts silently failing in CommonJS**: esbuild shims
+  `import.meta.url` to `__filename`, so `fileURLToPath(__filename)` threw
+  `ERR_INVALID_URL` under `require('onex-pdf')` and `readBundledFont()`
+  swallowed it — CJS backends never loaded `dist/fonts/*.ttf`. Font
+  resolution now prefers `__dirname` when running from a CJS bundle.
+- **Fixed Devanagari fallback not injecting for `setURL()` documents**: the
+  need was decided from the source HTML (empty for URL documents) instead of
+  the live DOM. The check now reads `document.body.innerText` after
+  navigation/`waitForSelector`, and re-checks right before the snapshot so
+  Hindi fetched after font injection still gets the fallback.
+- **Fixed `maxImageDpi` crashing on cross-origin images**: `toDataURL` on a
+  tainted canvas (e.g. `api.qrserver.com` QRs without CORS) threw
+  `SecurityError` and failed the whole `toBuffer()` call. Each image is now
+  re-encoded independently in a try/catch (cross-origin images are skipped
+  untouched), the swapped `src` is awaited via `img.decode()`, and
+  zero-area/hidden images are skipped.
+- Fallback-stack MutationObserver now aliases inserted *subtrees*
+  (`querySelectorAll('*')`), so `innerHTML`-rendered invoice blocks get
+  Devanagari coverage for all descendants, not just the root element.
+
 ## 1.1.0 (2026-12-01)
 
 Production readiness: Puppeteer-replacement parity, bundled Hindi fonts, and a
