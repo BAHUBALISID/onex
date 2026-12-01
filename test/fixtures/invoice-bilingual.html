@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="hi">
+  <head>
+    <meta charset="UTF-8" />
+    <title>माँ गायत्री ज्वेलर्स — Tax Invoice</title>
+    <style>
+      /* Screen-first layout exactly like a real billing frontend: the page CSS
+         asks for fonts that do not cover Devanagari (Inter/Arial), so the
+         bundled-fallback pipeline has to kick in for Hindi to render. */
+      @page { size: A4; margin: 0; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: 'Inter', 'Helvetica Neue', Arial, sans-serif;
+        font-size: 11pt;
+        color: #222;
+        padding: 10mm;
+      }
+      header { display: flex; align-items: center; gap: 6mm; }
+      header img { width: 30mm; height: 10mm; object-fit: contain; }
+      h1 { color: #8b2020; font-size: 17pt; margin: 0; }
+      .meta { text-align: right; margin-left: auto; }
+      table { border-collapse: collapse; width: 100%; margin-top: 4mm; }
+      th, td { border: 1px solid #999; padding: 2mm 3mm; text-align: left; }
+      th { background: #f2e8e8; }
+      .total { font-weight: bold; font-size: 13pt; }
+      .sign { margin-top: 8mm; display: flex; justify-content: space-between; align-items: flex-end; }
+      .sign img { width: 40mm; }
+      .qr { text-align: center; }
+      .qr img { width: 22mm; }
+      .photo img { width: 60mm; display: block; margin-top: 4mm; }
+      .break { break-before: page; }
+    </style>
+  </head>
+  <body>
+    <div id="app"><div class="loading">Loading bill data...</div></div>
+
+    <script>
+      // Simulates the real frontend flow: fetch invoice data after page load,
+      // then swap the spinner for the fully rendered invoice.
+      const data = {
+        shop: 'माँ गायत्री ज्वेलर्स',
+        address: 'सदाशिव कॉलोनी, जयपुर (राज.)',
+        gstin: '08ABCDE1234F1Z5',
+        items: [
+          ['सोने की अंगूठी (Gold ring)', '1', '₹ 8,500.00'],
+          ['चाँदी की प्लेट (Silver plate)', '2', '₹ 2,450.50'],
+          ['मंगलसूत्र (Mangalsutra)', '1', '₹ 1,395.00'],
+        ],
+        total: '₹ १२,३४५.५०',
+      };
+      window.addEventListener('load', () => {
+        setTimeout(() => {
+          const rows = data.items
+            .map((it) => `<tr><td>${it[0]}</td><td>${it[1]}</td><td>${it[2]}</td></tr>`)
+            .join('');
+          document.getElementById('app').outerHTML = `
+            <div id="invoice">
+              <header>
+                <img src="images/logo.jpg" alt="logo" />
+                <div>
+                  <h1>${data.shop}</h1>
+                  <p>${data.address} — GSTIN: ${data.gstin}</p>
+                </div>
+                <div class="meta"><strong>Tax Invoice</strong><br />दिनांक: ०१/१२/२०२५</div>
+              </header>
+              <table>
+                <thead><tr><th>वस्तु (Item)</th><th>Qty</th><th>राशि (Amount)</th></tr></thead>
+                <tbody>${rows}</tbody>
+              </table>
+              <p class="total">कुल देय: ${data.total}</p>
+              <p>Conjuncts check: ज्ञ श्र प्र क्ष त्र द्व — ₹ symbol</p>
+              <div class="sign">
+                <div class="photo"><img src="images/photo.jpg" alt="storefront" /></div>
+                <div class="qr"><img src="images/qr.png" alt="UPI QR" /><br />Scan &amp; Pay (UPI)</div>
+                <div><img src="images/signature.png" alt="signature" /><br />अधिकृत हस्ताक्षर</div>
+              </div>
+            </div>`;
+        }, 250);
+      });
+    </script>
+  </body>
+</html>

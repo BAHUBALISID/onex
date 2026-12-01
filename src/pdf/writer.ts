@@ -10,6 +10,8 @@
  */
 import { deflateSync } from 'node:zlib';
 import {
+  isArray,
+  isName,
   isStream,
   type PdfDict,
   type PdfObject,
@@ -242,13 +244,62 @@ function stmOf(o: IndirectObject): PdfStream {
   return o.object as PdfStream;
 }
 
+/** Stream filters the writer can decode and recompress safely. */
+const RECOMPRESSIBLE_FILTERS = new Set(['FlateDecode', 'ASCIIHexDecode', 'ASCII85Decode']);
+
+/** True when a stream's filter chain is already final binary image data. */
+export function isPassthroughFilter(stm: PdfStream): boolean {
+  const filter = stm.dict.map.get('Filter');
+  const names: string[] = [];
+  if (isName(filter)) names.push(filter.name);
+  else if (isArray(filter)) {
+    for (const it of filter.items) if (isName(it)) names.push(it.name);
+  }
+  // No filter means the raw bytes are the content: safe to recompress.
+  if (names.length === 0) return false;
+  // Any non-recompressible filter (DCTDecode/JPXDecode/CCITTFaxDecode/...)
+  // marks the bytes as final encoded data — recompressing them or replacing
+  // the filter header corrupts the stream.
+  return names.some((n) => !RECOMPRESSIBLE_FILTERS.has(n));
+}
+
 /** Serialize a stream object: recompress its decoded data. */
 function serializeStream(stm: PdfStream, level: number): Buffer {
+  // Final encoded data (JPEG/JPEG2000/fax images): write bytes unchanged and
+  // keep the original /Filter — never deflate over already-encoded streams.
+  if (isPassthroughFilter(stm)) {
+    const parts: string[] = [];
+    for (const [k, v] of stm.dict.map) {
+      if (k === 'Length') continue; // recalculated below
+      parts.push('/' + escapeName(k) + ' ' + serializeObject(v));
+    }
+    parts.push(`/Length ${stm.raw.length}`);
+    const head = '<< ' + parts.join(' ') + ' >>\nstream\n';
+    return Buffer.concat([
+      Buffer.from(head, 'latin1'),
+      stm.raw,
+      Buffer.from('\nendstream', 'latin1'),
+    ]);
+  }
+
   let data: Buffer;
   try {
     data = decodeStream(stm.raw, stm.dict);
   } catch {
-    data = stm.raw; // unknown filter: write bytes unchanged
+    // Undecodable despite a recompressible-looking filter: write unchanged
+    // rather than risk re-encoding corrupt data.
+    const parts: string[] = [];
+    for (const [k, v] of stm.dict.map) {
+      if (k === 'Length') continue;
+      parts.push('/' + escapeName(k) + ' ' + serializeObject(v));
+    }
+    parts.push(`/Length ${stm.raw.length}`);
+    const head = '<< ' + parts.join(' ') + ' >>\nstream\n';
+    return Buffer.concat([
+      Buffer.from(head, 'latin1'),
+      stm.raw,
+      Buffer.from('\nendstream', 'latin1'),
+    ]);
   }
   const compressed = deflateSync(data, { level });
   const parts: string[] = [];

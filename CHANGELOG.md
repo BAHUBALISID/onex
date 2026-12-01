@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.1.0 (2026-12-01)
+
+Production readiness: Puppeteer-replacement parity, bundled Hindi fonts, and a
+critical optimizer fix for JPEG images (suite 84/84).
+
+- **Fixed JPEG/JPEG2000 corruption in the optimizer** (critical): streams with
+  non-recompressible filters (`/DCTDecode`, `/JPXDecode`, `/CCITTFaxDecode`)
+  used to fall back to raw bytes that were then deflated and stamped with a
+  `/FlateDecode` header — silently corrupting every embedded JPEG (logos, QR
+  photos, signatures) whenever `optimize` was enabled. Such streams are now
+  written back byte-identical with their original filter, and undecodable
+  Flate streams are left untouched instead of being re-encoded.
+- **Bundled Devanagari + Latin fonts**: `dist/fonts/` now ships Noto Sans
+  Devanagari (400/700) and Noto Sans (400/700). When the content contains
+  Devanagari, ONEX auto-injects unicode-range `@font-face` fallbacks and
+  appends them to every computed font stack — Hindi renders correctly even
+  when the server has no Hindi fonts (`fc-list :lang=hi` empty) and the page
+  CSS asks for Inter/Arial/sans-serif. Rendering waits for
+  `document.fonts.ready` so the snapshot never captures unparsed fonts.
+- **Puppeteer-replacement render options**:
+  - `waitUntil`: `'load' | 'domcontentloaded' | 'networkidle' | 'commit'` (was hardcoded `'load'`)
+  - `waitForSelector` + timeout: render only after async data fetch completes
+  - `waitForImages` (default true) + `extraWaitMs`: logos/signatures/QRs fully loaded
+  - `emulateMedia`: `'screen' | 'print'` for screen-first layouts
+  - `scale` (CSS pixel scaling), passed through to Chromium
+  - `margins` now accept CSS units — `"10mm"`, `"36pt"`, `"1in"`, `"96px"` —
+    and default to **0** on all sides (invoice layouts are full-bleed; the
+    old 36 pt default broke bill templates designed at 0 mm)
+- **Render-time image re-encoding**: `maxImageDpi` (default 200) and
+  `imageQuality` (default 0.82) downscale/ JPEG-compress oversized embedded
+  images (3000 px camera logos etc.) before the PDF snapshot — big size wins
+  for WhatsApp-delivered invoices.
+- **Crash-resilient engine**: the warm browser is reused across renders with a
+  fresh context per document (storage/cookie isolation), and a crashed
+  browser is relaunched transparently on the next render.
+- **Root/Ubuntu 23.10+ support**: `allowInsecureSandboxForRoot: true`
+  (launch option) is an explicit, root-only opt-in for `--no-sandbox` on
+  hosts where `apparmor_restrict_unprivileged_userns=1` makes Chromium crash
+  under root. Refused when not running as root; see SECURITY.md.
+- Chrome auto-discovery now also scans the Puppeteer cache layout
+  (`~/.cache/puppeteer/chrome/*/chrome-linux*/chrome`).
+- New regression suites: stream-integrity (6 tests: filter passthrough,
+  optimizer round-trips) and bilingual invoice flow (6 tests: async data
+  wait, JPEG/PNG/QR integrity through optimize, image re-encoding, crash
+  recovery, CSS-unit margins, screen media emulation).
+
 ## 1.0.1 (2026-12-01)
 
 Audit fixes (full re-verification pass; suite now genuinely green, 72/72):

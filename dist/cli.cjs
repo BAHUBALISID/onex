@@ -840,18 +840,136 @@ var init_manager = __esm({
   }
 });
 
+// src/fonts/runtime-fonts.ts
+function fontsDir() {
+  const here = (0, import_node_path2.dirname)((0, import_node_url.fileURLToPath)(__filename));
+  for (const cand of [(0, import_node_path2.join)(here, "..", "..", "fonts"), (0, import_node_path2.join)(here, "..", "fonts"), (0, import_node_path2.join)(here, "fonts")]) {
+    if ((0, import_node_fs2.existsSync)(cand)) return cand;
+  }
+  return (0, import_node_path2.join)(here, "..", "fonts");
+}
+function readBundledFont(file) {
+  const cached = fontCache.get(file);
+  if (cached) return cached;
+  try {
+    const buf = (0, import_node_fs2.readFileSync)((0, import_node_path2.join)(fontsDir(), file));
+    fontCache.set(file, buf);
+    return buf;
+  } catch {
+    return null;
+  }
+}
+function buildFontInjectionCss(registered, opts = {}) {
+  const parts = [];
+  for (const f of registered) {
+    const b64 = f.bytes.toString("base64");
+    const format = f.format === "otf" ? "opentype" : "truetype";
+    parts.push(
+      `@font-face { font-family: "${f.family}"; src: url(data:font/${format};base64,${b64}) format("${format}"); font-weight: ${f.weight}; font-style: ${f.italic ? "italic" : "normal"}; }`
+    );
+  }
+  if (opts.devanagariFallback !== false && !opts.skipFallback) {
+    for (const bf of BUNDLED_FONTS) {
+      const buf = readBundledFont(bf.file);
+      if (!buf) continue;
+      const b64 = buf.toString("base64");
+      parts.push(
+        `@font-face { font-family: "${bf.family}"; src: url(data:font/ttf;base64,${b64}) format("truetype"); font-weight: ${bf.weight}; font-style: ${bf.style}; unicode-range: ${bf.unicodeRange}; }`
+      );
+    }
+  }
+  return parts.join("\n");
+}
+function buildFallbackStackScript() {
+  return `(function () {
+  var FALLBACKS = 'Noto Sans Devanagari', LATIN = 'Noto Sans';
+  function apply(node) {
+    var cs = getComputedStyle(node);
+    var stack = cs.fontFamily || '';
+    if (stack.indexOf(FALLBACKS) !== -1) return;
+    node.style.fontFamily = stack + ', ' + FALLBACKS + ', ' + LATIN;
+  }
+  var els = document.querySelectorAll('*');
+  for (var i = 0; i < els.length; i++) {
+    if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+  }
+  var mo = new MutationObserver(function (muts) {
+    for (var m = 0; m < muts.length; m++) {
+      for (var n = 0; n < muts[m].addedNodes.length; n++) {
+        var node = muts[m].addedNodes[n];
+        if (node.nodeType !== 1) continue;
+        if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE') continue;
+        apply(node);
+      }
+    }
+  });
+  mo.observe(document.documentElement, { childList: true, subtree: true });
+})();`;
+}
+function needsDevanagariFallback(html) {
+  return DEVANAGARI_RE.test(html);
+}
+var import_node_fs2, import_node_path2, import_node_url, BUNDLED_FONTS, DEVANAGARI_RE, fontCache;
+var init_runtime_fonts = __esm({
+  "src/fonts/runtime-fonts.ts"() {
+    "use strict";
+    import_node_fs2 = require("node:fs");
+    import_node_path2 = require("node:path");
+    import_node_url = require("node:url");
+    BUNDLED_FONTS = [
+      {
+        file: "NotoSansDevanagari-Regular.ttf",
+        family: "Noto Sans Devanagari",
+        weight: 400,
+        style: "normal",
+        // Devanagari + Vedic extensions + Devanagari Extended.
+        unicodeRange: "U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+20B9, U+A830-A839"
+      },
+      {
+        file: "NotoSansDevanagari-Bold.ttf",
+        family: "Noto Sans Devanagari",
+        weight: 700,
+        style: "normal",
+        unicodeRange: "U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+20B9, U+A830-A839"
+      },
+      {
+        file: "NotoSans-Regular.ttf",
+        family: "Noto Sans",
+        weight: 400,
+        style: "normal",
+        unicodeRange: "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2190-21BB"
+      },
+      {
+        file: "NotoSans-Bold.ttf",
+        family: "Noto Sans",
+        weight: 700,
+        style: "normal",
+        unicodeRange: "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2190-21BB"
+      }
+    ];
+    DEVANAGARI_RE = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF]/;
+    fontCache = /* @__PURE__ */ new Map();
+  }
+});
+
 // src/fonts/index.ts
 var fonts_exports = {};
 __export(fonts_exports, {
+  BUNDLED_FONTS: () => BUNDLED_FONTS,
   FontManager: () => FontManager,
   FontParseError: () => FontParseError,
-  parseFont: () => parseFont
+  buildFallbackStackScript: () => buildFallbackStackScript,
+  buildFontInjectionCss: () => buildFontInjectionCss,
+  needsDevanagariFallback: () => needsDevanagariFallback,
+  parseFont: () => parseFont,
+  readBundledFont: () => readBundledFont
 });
 var init_fonts = __esm({
   "src/fonts/index.ts"() {
     "use strict";
     init_manager();
     init_parser();
+    init_runtime_fonts();
   }
 });
 
@@ -859,7 +977,7 @@ var init_fonts = __esm({
 function resolveSecurity(opts = {}) {
   return {
     allowFileAccess: opts.allowFileAccess ?? DEFAULT_SECURITY.allowFileAccess,
-    fileAccessRoot: opts.fileAccessRoot ? (0, import_node_path2.resolve)(opts.fileAccessRoot) : null,
+    fileAccessRoot: opts.fileAccessRoot ? (0, import_node_path3.resolve)(opts.fileAccessRoot) : null,
     allowedSchemes: opts.allowedSchemes ?? DEFAULT_SECURITY.allowedSchemes,
     allowedHosts: opts.allowedHosts && opts.allowedHosts.length > 0 ? opts.allowedHosts : null,
     blockedHosts: opts.blockedHosts ?? [],
@@ -902,8 +1020,8 @@ function checkUrl(url, sec, purpose = "load") {
       );
     }
     if (sec.fileAccessRoot) {
-      const p = (0, import_node_url.fileURLToPath)(parsed);
-      const root = (0, import_node_path2.resolve)(sec.fileAccessRoot);
+      const p = (0, import_node_url2.fileURLToPath)(parsed);
+      const root = (0, import_node_path3.resolve)(sec.fileAccessRoot);
       if (!p.startsWith(root + "/") && p !== root) {
         throw new SecurityError(
           `File access outside allowed root: ${p} (root: ${root})`,
@@ -935,12 +1053,12 @@ function checkUrl(url, sec, purpose = "load") {
   return parsed;
 }
 function checkFilePath(path, sec, ...roots) {
-  const abs = (0, import_node_path2.resolve)(path);
-  if (sec.allowFileAccess && (!sec.fileAccessRoot || abs.startsWith((0, import_node_path2.resolve)(sec.fileAccessRoot)))) {
+  const abs = (0, import_node_path3.resolve)(path);
+  if (sec.allowFileAccess && (!sec.fileAccessRoot || abs.startsWith((0, import_node_path3.resolve)(sec.fileAccessRoot)))) {
     return abs;
   }
   for (const root of roots) {
-    const r = (0, import_node_path2.resolve)(root);
+    const r = (0, import_node_path3.resolve)(root);
     if (abs === r || abs.startsWith(r + "/")) return abs;
   }
   throw new SecurityError(
@@ -956,12 +1074,12 @@ function checkInputSize(bytes, sec) {
     );
   }
 }
-var import_node_path2, import_node_url, DEFAULT_SECURITY, SecurityError;
+var import_node_path3, import_node_url2, DEFAULT_SECURITY, SecurityError;
 var init_security = __esm({
   "src/security.ts"() {
     "use strict";
-    import_node_path2 = require("node:path");
-    import_node_url = require("node:url");
+    import_node_path3 = require("node:path");
+    import_node_url2 = require("node:url");
     DEFAULT_SECURITY = Object.freeze({
       allowFileAccess: false,
       fileAccessRoot: null,
@@ -1828,12 +1946,47 @@ ${xrefOffset}
 function stmOf(o) {
   return o.object;
 }
+function isPassthroughFilter(stm) {
+  const filter = stm.dict.map.get("Filter");
+  const names = [];
+  if (isName(filter)) names.push(filter.name);
+  else if (isArray(filter)) {
+    for (const it of filter.items) if (isName(it)) names.push(it.name);
+  }
+  if (names.length === 0) return false;
+  return names.some((n) => !RECOMPRESSIBLE_FILTERS.has(n));
+}
 function serializeStream(stm, level) {
+  if (isPassthroughFilter(stm)) {
+    const parts2 = [];
+    for (const [k, v] of stm.dict.map) {
+      if (k === "Length") continue;
+      parts2.push("/" + escapeName(k) + " " + serializeObject(v));
+    }
+    parts2.push(`/Length ${stm.raw.length}`);
+    const head2 = "<< " + parts2.join(" ") + " >>\nstream\n";
+    return Buffer.concat([
+      Buffer.from(head2, "latin1"),
+      stm.raw,
+      Buffer.from("\nendstream", "latin1")
+    ]);
+  }
   let data;
   try {
     data = decodeStream(stm.raw, stm.dict);
   } catch {
-    data = stm.raw;
+    const parts2 = [];
+    for (const [k, v] of stm.dict.map) {
+      if (k === "Length") continue;
+      parts2.push("/" + escapeName(k) + " " + serializeObject(v));
+    }
+    parts2.push(`/Length ${stm.raw.length}`);
+    const head2 = "<< " + parts2.join(" ") + " >>\nstream\n";
+    return Buffer.concat([
+      Buffer.from(head2, "latin1"),
+      stm.raw,
+      Buffer.from("\nendstream", "latin1")
+    ]);
   }
   const compressed = (0, import_node_zlib2.deflateSync)(data, { level });
   const parts = [];
@@ -1850,7 +2003,7 @@ function serializeStream(stm, level) {
     Buffer.from("\nendstream", "latin1")
   ]);
 }
-var import_node_zlib2, OBJSTM_MAX;
+var import_node_zlib2, OBJSTM_MAX, RECOMPRESSIBLE_FILTERS;
 var init_writer = __esm({
   "src/pdf/writer.ts"() {
     "use strict";
@@ -1858,6 +2011,7 @@ var init_writer = __esm({
     init_objects();
     init_parser2();
     OBJSTM_MAX = 100;
+    RECOMPRESSIBLE_FILTERS = /* @__PURE__ */ new Set(["FlateDecode", "ASCIIHexDecode", "ASCII85Decode"]);
   }
 });
 
@@ -3022,10 +3176,11 @@ __export(src_exports, {
   parsePdf: () => parsePdf,
   validatePdf: () => validatePdf
 });
-function validateArgs(args) {
+function validateArgs(args, allowNoSandbox = false) {
   for (const a of args) {
     const key = a.split("=")[0];
     if (FORBIDDEN_SWITCHES.has(key)) {
+      if (allowNoSandbox && key === "--no-sandbox") continue;
       throw new SecurityError(
         `Refusing to launch Chromium with ${key}: it disables browser security. ONEX never disables the sandbox by default (see SECURITY.md).`,
         "ONEX_UNSAFE_BROWSER_ARG"
@@ -3034,17 +3189,22 @@ function validateArgs(args) {
   }
   return args;
 }
+function isRoot() {
+  return typeof process.getuid === "function" && process.getuid() === 0;
+}
 async function findChromium(explicit) {
   const candidates = [];
   if (explicit) candidates.push(explicit);
   if (process.env.ONEX_CHROME_PATH) candidates.push(process.env.ONEX_CHROME_PATH);
-  const { existsSync, readdirSync } = await import("node:fs");
+  const { existsSync: existsSync2, readdirSync } = await import("node:fs");
   if (process.env.HOME) {
     try {
-      const cacheDir = `${process.env.HOME}/.cache/ms-playwright`;
-      if (existsSync(cacheDir)) {
+      for (const cacheDir of [`${process.env.HOME}/.cache/ms-playwright`, `${process.env.HOME}/.cache/puppeteer`]) {
+        if (!existsSync2(cacheDir)) continue;
         for (const entry of readdirSync(cacheDir)) {
-          if (entry.startsWith("chromium")) {
+          const isPw = entry.startsWith("chromium");
+          const isPp = cacheDir.endsWith("puppeteer");
+          if (isPw) {
             for (const sub of [
               "chrome-linux64/chrome",
               "chrome-linux/chrome",
@@ -3052,7 +3212,12 @@ async function findChromium(explicit) {
               "chrome-win/chrome.exe"
             ]) {
               const p = `${cacheDir}/${entry}/${sub}`;
-              if (existsSync(p)) candidates.push(p);
+              if (existsSync2(p)) candidates.push(p);
+            }
+          } else if (isPp) {
+            for (const sub of ["chrome-linux64/chrome", "chrome-linux/chrome"]) {
+              const p = `${cacheDir}/${entry}/${sub}`;
+              if (existsSync2(p)) candidates.push(p);
             }
           }
         }
@@ -3069,7 +3234,7 @@ async function findChromium(explicit) {
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   );
   for (const c of candidates) {
-    if (existsSync(c)) return c;
+    if (existsSync2(c)) return c;
   }
   return null;
 }
@@ -3085,6 +3250,20 @@ function ensureHtmlDoc(html, lang) {
   }
   return `<!DOCTYPE html><html${lang ? ` lang="${lang}"` : ""}><head><meta charset="utf-8"></head><body>${html}</body></html>`;
 }
+function toChromiumLength(v, fallbackPt) {
+  if (v === void 0 || v === null) return ptToInches(fallbackPt);
+  if (typeof v === "number") return ptToInches(v);
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*(pt|px|in|mm|cm|pc)?\s*$/.exec(v);
+  if (!m) throw new Error(`Invalid CSS length: "${v}" (use e.g. "10mm", "36pt", "1in", "96px" or a number)`);
+  const n = parseFloat(m[1]);
+  const unit = m[2] ?? "pt";
+  if (unit === "px") return `${n}px`;
+  return ptToInches(n * LENGTH_UNITS[unit]);
+}
+function ptToInches(pt) {
+  if (pt === 0) return "0";
+  return `${(pt / 72).toFixed(3)}in`;
+}
 function countPageObjects(bytes) {
   const s = bytes.toString("latin1");
   const m = s.match(/\/Type\s*\/Page[^s]/g);
@@ -3094,21 +3273,22 @@ async function inspectFont(pathOrBuffer) {
   const fm = new FontManager();
   return fm.inspectFontFile(pathOrBuffer);
 }
-var import_promises2, import_node_path3, import_playwright_core, VERSION, PAGE_FORMATS, FORBIDDEN_SWITCHES, Limiter, ONEXDocument, ONEXEngine, ONEX;
+var import_promises2, import_node_path4, import_playwright_core, VERSION, PAGE_FORMATS, FORBIDDEN_SWITCHES, Limiter, ONEXDocument, ONEXEngine, LENGTH_UNITS, ONEX;
 var init_src = __esm({
   "src/index.ts"() {
     "use strict";
     import_promises2 = require("node:fs/promises");
-    import_node_path3 = require("node:path");
+    import_node_path4 = require("node:path");
     import_playwright_core = require("playwright-core");
     init_fonts();
+    init_runtime_fonts();
     init_security();
     init_optimize();
     init_inspect();
     init_unicode();
     init_merge();
     init_parser2();
-    VERSION = "1.0.1";
+    VERSION = "1.1.0";
     PAGE_FORMATS = {
       A3: { width: 842, height: 1191 },
       A4: { width: 595, height: 842 },
@@ -3197,7 +3377,7 @@ var init_src = __esm({
         this.metadata = { ...this.metadata, ...meta };
         return this;
       }
-      /** Set default page margins in points. */
+      /** Set default page margins (CSS units or points; 0 = full-bleed). */
       async setMargins(margins) {
         this.assertOpen();
         this.renderOptions.margins = margins;
@@ -3245,8 +3425,8 @@ var init_src = __esm({
       async save(path, opts = {}) {
         this.assertOpen();
         const buf = await this.toBuffer(opts);
-        const abs = (0, import_node_path3.resolve)(path);
-        await (0, import_promises2.mkdir)((0, import_node_path3.dirname)(abs), { recursive: true });
+        const abs = (0, import_node_path4.resolve)(path);
+        await (0, import_promises2.mkdir)((0, import_node_path4.dirname)(abs), { recursive: true });
         await (0, import_promises2.writeFile)(abs, buf);
         return this;
       }
@@ -3321,17 +3501,61 @@ var init_src = __esm({
     };
     ONEXEngine = class _ONEXEngine {
       browser = null;
-      context = null;
+      launching = null;
       limiter;
       closed = false;
       fonts;
       security;
       backend;
+      /** Launch configuration, kept so the browser can be relaunched after a crash. */
+      executablePath = null;
+      launchArgs = [];
+      headless = true;
+      /** Count of crash-triggered relaunches (diagnostics). */
+      relaunchCount = 0;
+      /**
+       * Kill the browser process (test/diagnostic hook). The next render
+       * relaunches it transparently via ensureBrowser().
+       */
+      async killBrowserForTest() {
+        try {
+          await this.browser?.close();
+        } catch {
+        }
+        this.browser = null;
+      }
       constructor(backend, security) {
         this.backend = backend;
         this.security = security;
         this.fonts = new FontManager();
         this.limiter = new Limiter(security.maxConcurrency);
+      }
+      /**
+       * Start the browser if it is not running. Called at launch and again after
+       * a crash: Chromium processes die in long-lived servers, and a render
+       * should never fail permanently because one browser instance did.
+       */
+      async ensureBrowser() {
+        if (this.browser?.isConnected()) return;
+        if (!this.executablePath) throw new Error("Engine has no executable configured");
+        if (this.launching) return this.launching;
+        this.launching = (async () => {
+          const hadCrash = this.browser !== null;
+          this.browser = await import_playwright_core.chromium.launch({
+            executablePath: this.executablePath ?? void 0,
+            headless: this.headless,
+            args: this.launchArgs
+          });
+          this.browser.on("disconnected", () => {
+            if (!this.closed) this.relaunchCount++;
+          });
+          if (hadCrash) this.relaunchCount++;
+        })();
+        try {
+          await this.launching;
+        } finally {
+          this.launching = null;
+        }
       }
       static async launch(opts = {}) {
         const backend = opts.backend ?? "chromium";
@@ -3346,15 +3570,21 @@ var init_src = __esm({
             "No Chromium executable found. Install one and either pass executablePath, set ONEX_CHROME_PATH, or install a system Chrome/Chromium. ONEX deliberately does not download browsers on install."
           );
         }
-        const safeArgs = validateArgs(opts.args ?? []);
+        const rootNoSandbox = opts.allowInsecureSandboxForRoot === true && isRoot();
+        if (opts.allowInsecureSandboxForRoot === true && !isRoot()) {
+          throw new SecurityError(
+            "allowInsecureSandboxForRoot was set but the process is not running as root. Run the service as a non-root user instead (see SECURITY.md).",
+            "ONEX_INSECURE_SANDBOX_MISUSE"
+          );
+        }
+        const safeArgs = validateArgs(opts.args ?? [], rootNoSandbox);
         const defaultArgs = ["--disable-dev-shm-usage"];
-        engine.browser = await import_playwright_core.chromium.launch({
-          executablePath: exe,
-          headless: opts.headless ?? true,
-          args: [...defaultArgs, ...safeArgs]
-        });
-        engine.context = await engine.browser.newContext();
-        engine.installResourcePolicy(engine.context, security);
+        if (rootNoSandbox) safeArgs.push("--no-sandbox");
+        engine.executablePath = exe;
+        engine.launchArgs = [...defaultArgs, ...safeArgs];
+        engine.headless = opts.headless ?? true;
+        engine.security = security;
+        await engine.ensureBrowser();
         return engine;
       }
       /** Create a new document bound to this engine. */
@@ -3408,26 +3638,49 @@ var init_src = __esm({
       /** Render a document (internal; called by ONEXDocument.toBuffer). */
       async renderInternal(doc, opts) {
         this.assertOpen();
-        if (!this.context) throw new Error("Engine has no browser context");
         await this.limiter.acquire();
         let page = null;
+        let context = null;
         const timeout = this.security.timeoutMs;
         try {
-          page = await this.context.newPage();
+          await this.ensureBrowser();
+          context = await this.browser.newContext();
+          this.installResourcePolicy(context, this.security);
+          page = await context.newPage();
           page.setDefaultTimeout(timeout);
           const url = doc.getUrl();
+          const waitUntil = opts.waitUntil ?? "load";
           if (url) {
-            await page.goto(url, { waitUntil: "load", timeout });
+            await page.goto(url, { waitUntil, timeout });
           } else {
-            const html = doc.getHtml() ?? "";
+            const html2 = doc.getHtml() ?? "";
             const lang = doc.getLanguage();
-            const wrapped = ensureHtmlDoc(html, lang);
-            await page.setContent(wrapped, { waitUntil: "load", timeout });
+            const wrapped = ensureHtmlDoc(html2, lang);
+            await page.setContent(wrapped, { waitUntil, timeout });
           }
-          if (opts.injectFonts !== false) {
-            const css = this.buildFontFaceCss();
+          if (opts.emulateMedia) {
+            await page.emulateMedia({ media: opts.emulateMedia });
+          }
+          if (opts.waitForSelector) {
+            await page.waitForSelector(opts.waitForSelector, { timeout });
+          }
+          const html = doc.getHtml() ?? "";
+          const wantFallback = opts.fallbackFonts !== false && opts.injectFonts !== false && needsDevanagariFallback(html);
+          if (opts.injectFonts !== false || wantFallback) {
+            const registered = this.fonts.list().map((f) => ({
+              family: f.family,
+              weight: f.weight,
+              italic: f.italic,
+              bytes: this.fonts.fontBytes(f.id),
+              format: f.format
+            })).filter((f) => f.bytes);
+            const css = buildFontInjectionCss(registered, {
+              devanagariFallback: wantFallback,
+              skipFallback: !wantFallback
+            });
             if (css) {
               await page.addStyleTag({ content: css });
+              await page.evaluate(buildFallbackStackScript());
             }
           }
           const meta = doc.getMetadata();
@@ -3436,27 +3689,82 @@ var init_src = __esm({
               document.title = title;
             }, meta.title);
           }
+          if (opts.waitForImages !== false) {
+            await page.evaluate(async () => {
+              const imgs = Array.from(document.images);
+              await Promise.all(
+                imgs.map(
+                  (img) => img.complete && img.naturalWidth > 0 ? void 0 : new Promise((res) => {
+                    img.addEventListener("load", () => res(), { once: true });
+                    img.addEventListener("error", () => res(), { once: true });
+                  })
+                )
+              );
+            });
+          }
+          const maxDpi = opts.maxImageDpi ?? 200;
+          const quality = opts.imageQuality ?? 0.82;
+          if (maxDpi > 0) {
+            await page.evaluate(
+              async ({ dpi, q }) => {
+                const cmPerPx = 96 / 2.54 / dpi;
+                const jobs = [];
+                for (const img of Array.from(document.images)) {
+                  const w = img.naturalWidth;
+                  const h = img.naturalHeight;
+                  if (!w || !h) continue;
+                  const rect = img.getBoundingClientRect();
+                  const maxW = Math.ceil(Math.max(rect.width, 1) * (dpi / 96) * 1.25);
+                  const maxH = Math.ceil(Math.max(rect.height, 1) * (dpi / 96) * 1.25);
+                  if (w <= maxW && h <= maxH) continue;
+                  const scale = Math.min(maxW / w, maxH / h);
+                  const isPng = (img.currentSrc || img.src || "").includes("image/png") || img.src.startsWith("data:image/png");
+                  jobs.push(
+                    new Promise((res) => {
+                      const c = document.createElement("canvas");
+                      c.width = Math.max(1, Math.round(w * scale));
+                      c.height = Math.max(1, Math.round(h * scale));
+                      const ctx = c.getContext("2d");
+                      if (!ctx) return res();
+                      ctx.drawImage(img, 0, 0, c.width, c.height);
+                      const type = isPng ? "image/png" : "image/jpeg";
+                      const url2 = c.toDataURL(type, type === "image/jpeg" ? q : void 0);
+                      img.src = url2;
+                      res();
+                    })
+                  );
+                }
+                await Promise.all(jobs);
+              },
+              { dpi: maxDpi, q: quality }
+            );
+          }
+          await page.evaluate(() => document.fonts?.ready);
+          if (opts.extraWaitMs && opts.extraWaitMs > 0) {
+            await page.waitForTimeout(opts.extraWaitMs);
+          }
           const format = opts.format ?? "A4";
           const size = opts.size ?? PAGE_FORMATS[format];
           const landscape = opts.landscape ?? false;
-          const margins = opts.margins ?? { top: 36, bottom: 36, left: 36, right: 36 };
+          const margins = opts.margins ?? { top: 0, bottom: 0, left: 0, right: 0 };
           const pdfBuffer = await page.pdf({
             // Chromium accepts in/mm/px but rejects 'pt'; convert points → inches.
             width: `${(size.width / 72).toFixed(3)}in`,
             height: `${(size.height / 72).toFixed(3)}in`,
             landscape,
             margin: {
-              top: `${(margins.top / 72).toFixed(3)}in`,
-              bottom: `${(margins.bottom / 72).toFixed(3)}in`,
-              left: `${(margins.left / 72).toFixed(3)}in`,
-              right: `${(margins.right / 72).toFixed(3)}in`
+              top: toChromiumLength(margins.top, 0),
+              bottom: toChromiumLength(margins.bottom, 0),
+              left: toChromiumLength(margins.left, 0),
+              right: toChromiumLength(margins.right, 0)
             },
             printBackground: opts.printBackground ?? true,
             preferCSSPageSize: opts.preferCSSPageSize ?? true,
             displayHeaderFooter: Boolean(opts.headerTemplate || opts.footerTemplate),
             headerTemplate: opts.headerTemplate,
             footerTemplate: opts.footerTemplate,
-            tagged: opts.tagged ?? false
+            tagged: opts.tagged ?? false,
+            scale: opts.scale && opts.scale > 0 && opts.scale <= 2 ? opts.scale : 1
           });
           const bytes = Buffer.from(pdfBuffer);
           const pageMarkers = countPageObjects(bytes);
@@ -3474,22 +3782,14 @@ var init_src = __esm({
             } catch {
             }
           }
+          if (context) {
+            try {
+              await context.close();
+            } catch {
+            }
+          }
           this.limiter.release();
         }
-      }
-      /** @font-face CSS for all registered fonts. */
-      buildFontFaceCss() {
-        const parts = [];
-        for (const f of this.fonts.list()) {
-          const buf = this.fonts.fontBytes(f.id);
-          if (!buf) continue;
-          const b64 = buf.toString("base64");
-          const format = f.format === "otf" ? "opentype" : "truetype";
-          parts.push(
-            `@font-face { font-family: "${f.family}"; src: url(data:font/${format};base64,${b64}) format("${format}"); font-weight: ${f.weight}; font-style: ${f.italic ? "italic" : "normal"}; }`
-          );
-        }
-        return parts.join("\n");
       }
       /** Block network requests per the security policy (defense in depth). */
       installResourcePolicy(context, security) {
@@ -3522,19 +3822,23 @@ var init_src = __esm({
         if (this.closed) return;
         this.closed = true;
         try {
-          await this.context?.close();
-        } catch {
-        }
-        try {
           await this.browser?.close();
         } catch {
         }
-        this.context = null;
         this.browser = null;
       }
       assertOpen() {
         if (this.closed) throw new Error("Engine is closed");
       }
+    };
+    LENGTH_UNITS = {
+      pt: 1,
+      px: 0.75,
+      // 96 CSS px per inch
+      in: 72,
+      mm: 72 / 25.4,
+      cm: 72 / 2.54,
+      pc: 12
     };
     ONEX = {
       launch: ONEXEngine.launch,
@@ -3545,7 +3849,7 @@ var init_src = __esm({
 
 // src/cli.ts
 var import_promises3 = require("node:fs/promises");
-var import_node_path4 = require("node:path");
+var import_node_path5 = require("node:path");
 var EXIT_OK = 0;
 var EXIT_ERROR = 1;
 var EXIT_USAGE = 2;
@@ -3607,7 +3911,7 @@ async function main() {
       }
       const [input, output] = positional;
       const { ONEXEngine: ONEXEngine2 } = await Promise.resolve().then(() => (init_src(), src_exports));
-      const html = await (0, import_promises3.readFile)((0, import_node_path4.resolve)(input), "utf8");
+      const html = await (0, import_promises3.readFile)((0, import_node_path5.resolve)(input), "utf8");
       const engine = await ONEXEngine2.launch({
         security: { allowFileAccess: true, timeoutMs: Number(flags.get("timeout") ?? 3e4) }
       });
@@ -3642,7 +3946,7 @@ async function main() {
         return EXIT_USAGE;
       }
       const { inspectPdf: inspectPdf2 } = await Promise.resolve().then(() => (init_inspect(), inspect_exports));
-      const bytes = await (0, import_promises3.readFile)((0, import_node_path4.resolve)(positional[0]));
+      const bytes = await (0, import_promises3.readFile)((0, import_node_path5.resolve)(positional[0]));
       const info = inspectPdf2(bytes);
       const lines = [
         `File:         ${positional[0]}`,
@@ -3676,7 +3980,7 @@ async function main() {
         return EXIT_USAGE;
       }
       const { optimizePdf: optimizePdf2 } = await Promise.resolve().then(() => (init_optimize(), optimize_exports));
-      const bytes = await (0, import_promises3.readFile)((0, import_node_path4.resolve)(positional[0]));
+      const bytes = await (0, import_promises3.readFile)((0, import_node_path5.resolve)(positional[0]));
       const level = flags.get("level") ?? "balanced";
       if (!["none", "fast", "balanced", "maximum"].includes(level)) {
         process.stderr.write(`Unknown level: ${level}
@@ -3684,7 +3988,7 @@ async function main() {
         return EXIT_USAGE;
       }
       const { bytes: out, report } = optimizePdf2(bytes, { level });
-      await (0, import_promises3.writeFile)((0, import_node_path4.resolve)(positional[1]), out);
+      await (0, import_promises3.writeFile)((0, import_node_path5.resolve)(positional[1]), out);
       process.stdout.write(
         `${positional[0]} -> ${positional[1]}: ${report.originalBytes} -> ${report.optimizedBytes} bytes (-${report.savedPercent.toFixed(1)}%), objects ${report.objectsBefore} -> ${report.objectsAfter}, duplicate streams removed: ${report.duplicateStreamsRemoved}
 `
@@ -3697,7 +4001,7 @@ async function main() {
         return EXIT_USAGE;
       }
       const { validatePdf: validatePdf2 } = await Promise.resolve().then(() => (init_inspect(), inspect_exports));
-      const bytes = await (0, import_promises3.readFile)((0, import_node_path4.resolve)(positional[0]));
+      const bytes = await (0, import_promises3.readFile)((0, import_node_path5.resolve)(positional[0]));
       const result = validatePdf2(bytes);
       for (const issue of result.issues) {
         const tag = issue.level === "error" ? "ERROR" : issue.level === "warning" ? "WARNING" : "INFO";
@@ -3712,7 +4016,7 @@ async function main() {
       const target = positional[0];
       if (target) {
         const { inspectFont: inspectFont2 } = await Promise.resolve().then(() => (init_src(), src_exports));
-        const report = await inspectFont2((0, import_node_path4.resolve)(target));
+        const report = await inspectFont2((0, import_node_path5.resolve)(target));
         const lines = [
           `Font:         ${report.family} ${report.subfamily}`,
           `PS name:      ${report.postScriptName}`,

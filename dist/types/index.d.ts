@@ -3,7 +3,7 @@ import { SecurityError, type ResolvedSecurity, type SecurityOptions } from './se
 import { optimizePdf, type OptimizeReport, type OptimizationLevel } from './optimize/index.js';
 import { inspectPdf, validatePdf, extractText, type PdfInspection, type ValidationResult } from './inspect/index.js';
 import { analyzeText, type TextDiagnostics } from './unicode/index.js';
-export declare const VERSION = "1.0.1";
+export declare const VERSION = "1.1.0";
 export type Backend = 'chromium';
 export interface LaunchOptions {
     backend?: Backend;
@@ -15,6 +15,15 @@ export interface LaunchOptions {
     security?: SecurityOptions;
     /** Headless mode; always headless in ONEX. */
     headless?: boolean;
+    /**
+     * Explicit opt-in for running without the Chromium sandbox when the process
+     * runs as root on hosts that restrict unprivileged user namespaces
+     * (kernel.apparmor_restrict_unprivileged_userns=1, common on Ubuntu 23.10+,
+     * where root + AppArmor otherwise makes Chromium crash at launch).
+     * NEVER enable this for untrusted content — the sandbox is a security
+     * boundary (see SECURITY.md). Prefer running the service as a non-root user.
+     */
+    allowInsecureSandboxForRoot?: boolean;
 }
 export interface Capabilities {
     backend: Backend;
@@ -29,6 +38,15 @@ export interface PageSize {
 }
 export type FormatName = 'A3' | 'A4' | 'A5' | 'Letter' | 'Legal' | 'Tabloid';
 export declare const PAGE_FORMATS: Record<FormatName, PageSize>;
+/** A length with a unit, e.g. "10mm", "36pt", "1in", "96px", or a bare number (points). */
+export type CssLength = string | number;
+/** Page margins with CSS units; each accepts "10mm" / "36pt" / "1in" / "96px" or a number (pt). */
+export interface CssMargins {
+    top?: CssLength;
+    bottom?: CssLength;
+    left?: CssLength;
+    right?: CssLength;
+}
 export interface Margins {
     top: number;
     bottom: number;
@@ -43,12 +61,15 @@ export interface DocumentMetadata {
     creator?: string;
     producer?: string;
 }
+/** When to consider the page loaded before rendering. */
+export type WaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
 export interface RenderOptions {
     format?: FormatName;
     /** Custom page size; overrides `format`. Points at 72dpi. */
     size?: PageSize;
     landscape?: boolean;
-    margins?: Margins;
+    /** Page margins. Default: 0 on all sides (invoice layouts are designed full-bleed). */
+    margins?: CssMargins;
     optimize?: OptimizationLevel;
     printBackground?: boolean;
     /** HTML template for headers/footers ({pageNumber} {totalPages}). */
@@ -58,6 +79,31 @@ export interface RenderOptions {
     preferCSSPageSize?: boolean;
     /** Attach registered fonts into the page before rendering. Default true. */
     injectFonts?: boolean;
+    /**
+     * Inject bundled fallback fonts (Noto Sans Devanagari 400/700, Noto Sans
+     * 400/700) for text the page's own font stack cannot render. Default true
+     * when the content contains Devanagari and the system has no Hindi font.
+     */
+    fallbackFonts?: boolean;
+    /** Load event to wait for before rendering. Default 'load'. */
+    waitUntil?: WaitUntil;
+    /** Wait for this CSS selector to appear (e.g. '.invoice-ready') before rendering. */
+    waitForSelector?: string;
+    /** Wait for all <img> elements to finish loading. Default true. */
+    waitForImages?: boolean;
+    /** Extra fixed delay after all other waits, in milliseconds. Default 0. */
+    extraWaitMs?: number;
+    /** Media to emulate: 'screen' keeps @media screen CSS (screen-first layouts). Default 'print'. */
+    emulateMedia?: 'screen' | 'print';
+    /** Scale the rendered page (CSS pixel dimensions). Default 1. */
+    scale?: number;
+    /**
+     * Re-encode oversized raster images (JPEG/PNG <img>) down to this DPI
+     * before rendering, to shrink huge logo/signature photos. Default 200.
+     */
+    maxImageDpi?: number;
+    /** JPEG quality (0–1) used when re-encoding oversized images. Default 0.82. */
+    imageQuality?: number;
     /** Tagged PDF (accessibility structure). Default false (smaller output). */
     tagged?: boolean;
 }
@@ -93,8 +139,8 @@ export declare class ONEXDocument {
     setLanguage(lang: string): Promise<this>;
     /** Set document metadata. */
     setMetadata(meta: DocumentMetadata): Promise<this>;
-    /** Set default page margins in points. */
-    setMargins(margins: Margins): Promise<this>;
+    /** Set default page margins (CSS units or points; 0 = full-bleed). */
+    setMargins(margins: CssMargins): Promise<this>;
     /** Set page size by named format or explicit dimensions. */
     setPageSize(size: FormatName | PageSize): Promise<this>;
     /** Configure render options in one call. */
@@ -120,13 +166,30 @@ export declare class ONEXDocument {
 }
 export declare class ONEXEngine {
     private browser;
-    private context;
+    private launching;
     private limiter;
     private closed;
     readonly fonts: FontManager;
-    readonly security: ResolvedSecurity;
+    security: ResolvedSecurity;
     private readonly backend;
+    /** Launch configuration, kept so the browser can be relaunched after a crash. */
+    executablePath: string | null;
+    launchArgs: string[];
+    headless: boolean;
+    /** Count of crash-triggered relaunches (diagnostics). */
+    relaunchCount: number;
+    /**
+     * Kill the browser process (test/diagnostic hook). The next render
+     * relaunches it transparently via ensureBrowser().
+     */
+    killBrowserForTest(): Promise<void>;
     private constructor();
+    /**
+     * Start the browser if it is not running. Called at launch and again after
+     * a crash: Chromium processes die in long-lived servers, and a render
+     * should never fail permanently because one browser instance did.
+     */
+    private ensureBrowser;
     static launch(opts?: LaunchOptions): Promise<ONEXEngine>;
     /** Create a new document bound to this engine. */
     createDocument(): Promise<ONEXDocument>;
@@ -140,8 +203,6 @@ export declare class ONEXEngine {
     listFonts(): RegisteredFont[];
     /** Render a document (internal; called by ONEXDocument.toBuffer). */
     renderInternal(doc: ONEXDocument, opts: RenderOptions): Promise<Buffer>;
-    /** @font-face CSS for all registered fonts. */
-    private buildFontFaceCss;
     /** Block network requests per the security policy (defense in depth). */
     private installResourcePolicy;
     /** Close the browser and free resources. Idempotent. */

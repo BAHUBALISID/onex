@@ -14,6 +14,7 @@ import { dirname, resolve } from 'node:path';
 import type { Browser, BrowserContext } from 'playwright-core';
 import { chromium } from 'playwright-core';
 import { FontManager, type FontInspectionReport, type RegisteredFont } from './fonts/index.js';
+import { buildFontInjectionCss, buildFallbackStackScript, needsDevanagariFallback } from './fonts/runtime-fonts.js';
 import {
   checkFilePath,
   checkInputSize,
@@ -27,7 +28,7 @@ import { optimizePdf, type OptimizeReport, type OptimizationLevel } from './opti
 import { inspectPdf, validatePdf, extractText, type PdfInspection, type ValidationResult } from './inspect/index.js';
 import { analyzeText, type TextDiagnostics } from './unicode/index.js';
 
-export const VERSION = '1.0.1';
+export const VERSION = '1.1.0';
 
 export type Backend = 'chromium';
 
@@ -41,6 +42,15 @@ export interface LaunchOptions {
   security?: SecurityOptions;
   /** Headless mode; always headless in ONEX. */
   headless?: boolean;
+  /**
+   * Explicit opt-in for running without the Chromium sandbox when the process
+   * runs as root on hosts that restrict unprivileged user namespaces
+   * (kernel.apparmor_restrict_unprivileged_userns=1, common on Ubuntu 23.10+,
+   * where root + AppArmor otherwise makes Chromium crash at launch).
+   * NEVER enable this for untrusted content — the sandbox is a security
+   * boundary (see SECURITY.md). Prefer running the service as a non-root user.
+   */
+  allowInsecureSandboxForRoot?: boolean;
 }
 
 export interface Capabilities {
@@ -67,6 +77,17 @@ export const PAGE_FORMATS: Record<FormatName, PageSize> = {
   Tabloid: { width: 792, height: 1224 },
 };
 
+/** A length with a unit, e.g. "10mm", "36pt", "1in", "96px", or a bare number (points). */
+export type CssLength = string | number;
+
+/** Page margins with CSS units; each accepts "10mm" / "36pt" / "1in" / "96px" or a number (pt). */
+export interface CssMargins {
+  top?: CssLength;
+  bottom?: CssLength;
+  left?: CssLength;
+  right?: CssLength;
+}
+
 export interface Margins {
   top: number;
   bottom: number;
@@ -83,12 +104,16 @@ export interface DocumentMetadata {
   producer?: string;
 }
 
+/** When to consider the page loaded before rendering. */
+export type WaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+
 export interface RenderOptions {
   format?: FormatName;
   /** Custom page size; overrides `format`. Points at 72dpi. */
   size?: PageSize;
   landscape?: boolean;
-  margins?: Margins;
+  /** Page margins. Default: 0 on all sides (invoice layouts are designed full-bleed). */
+  margins?: CssMargins;
   optimize?: OptimizationLevel;
   printBackground?: boolean;
   /** HTML template for headers/footers ({pageNumber} {totalPages}). */
@@ -98,6 +123,31 @@ export interface RenderOptions {
   preferCSSPageSize?: boolean;
   /** Attach registered fonts into the page before rendering. Default true. */
   injectFonts?: boolean;
+  /**
+   * Inject bundled fallback fonts (Noto Sans Devanagari 400/700, Noto Sans
+   * 400/700) for text the page's own font stack cannot render. Default true
+   * when the content contains Devanagari and the system has no Hindi font.
+   */
+  fallbackFonts?: boolean;
+  /** Load event to wait for before rendering. Default 'load'. */
+  waitUntil?: WaitUntil;
+  /** Wait for this CSS selector to appear (e.g. '.invoice-ready') before rendering. */
+  waitForSelector?: string;
+  /** Wait for all <img> elements to finish loading. Default true. */
+  waitForImages?: boolean;
+  /** Extra fixed delay after all other waits, in milliseconds. Default 0. */
+  extraWaitMs?: number;
+  /** Media to emulate: 'screen' keeps @media screen CSS (screen-first layouts). Default 'print'. */
+  emulateMedia?: 'screen' | 'print';
+  /** Scale the rendered page (CSS pixel dimensions). Default 1. */
+  scale?: number;
+  /**
+   * Re-encode oversized raster images (JPEG/PNG <img>) down to this DPI
+   * before rendering, to shrink huge logo/signature photos. Default 200.
+   */
+  maxImageDpi?: number;
+  /** JPEG quality (0–1) used when re-encoding oversized images. Default 0.82. */
+  imageQuality?: number;
   /** Tagged PDF (accessibility structure). Default false (smaller output). */
   tagged?: boolean;
 }
@@ -122,10 +172,11 @@ const FORBIDDEN_SWITCHES = new Set([
   '--no-zygote',
 ]);
 
-function validateArgs(args: string[]): string[] {
+function validateArgs(args: string[], allowNoSandbox = false): string[] {
   for (const a of args) {
     const key = a.split('=')[0];
     if (FORBIDDEN_SWITCHES.has(key)) {
+      if (allowNoSandbox && key === '--no-sandbox') continue; // explicit opt-in below
       throw new SecurityError(
         `Refusing to launch Chromium with ${key}: it disables browser security. ` +
           `ONEX never disables the sandbox by default (see SECURITY.md).`,
@@ -136,6 +187,11 @@ function validateArgs(args: string[]): string[] {
   return args;
 }
 
+/** True when the process runs as root (uid 0) — sandbox needs an explicit opt-in there. */
+function isRoot(): boolean {
+  return typeof process.getuid === 'function' && process.getuid() === 0;
+}
+
 /** Find a usable Chromium executable: explicit, env, or common system paths. */
 async function findChromium(explicit?: string): Promise<string | null> {
   const candidates: string[] = [];
@@ -144,17 +200,25 @@ async function findChromium(explicit?: string): Promise<string | null> {
   const { existsSync, readdirSync } = await import('node:fs');
   if (process.env.HOME) {
     // Playwright cache layout: chromium-*/chrome-linux{,64}/chrome
+    // Puppeteer cache layout: chrome/*/chrome-linux64/chrome
     try {
-      const cacheDir = `${process.env.HOME}/.cache/ms-playwright`;
-      if (existsSync(cacheDir)) {
+      for (const cacheDir of [`${process.env.HOME}/.cache/ms-playwright`, `${process.env.HOME}/.cache/puppeteer`]) {
+        if (!existsSync(cacheDir)) continue;
         for (const entry of readdirSync(cacheDir)) {
-          if (entry.startsWith('chromium')) {
+          const isPw = entry.startsWith('chromium');
+          const isPp = cacheDir.endsWith('puppeteer');
+          if (isPw) {
             for (const sub of [
               'chrome-linux64/chrome',
               'chrome-linux/chrome',
               'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
               'chrome-win/chrome.exe',
             ]) {
+              const p = `${cacheDir}/${entry}/${sub}`;
+              if (existsSync(p)) candidates.push(p);
+            }
+          } else if (isPp) {
+            for (const sub of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
               const p = `${cacheDir}/${entry}/${sub}`;
               if (existsSync(p)) candidates.push(p);
             }
@@ -257,8 +321,8 @@ export class ONEXDocument {
     return this;
   }
 
-  /** Set default page margins in points. */
-  async setMargins(margins: Margins): Promise<this> {
+  /** Set default page margins (CSS units or points; 0 = full-bleed). */
+  async setMargins(margins: CssMargins): Promise<this> {
     this.assertOpen();
     this.renderOptions.margins = margins;
     return this;
@@ -405,18 +469,66 @@ function stripHtml(html: string): string {
 
 export class ONEXEngine {
   private browser: Browser | null = null;
-  private context: BrowserContext | null = null;
+  private launching: Promise<void> | null = null;
   private limiter: Limiter;
   private closed = false;
   readonly fonts: FontManager;
-  readonly security: ResolvedSecurity;
+  security: ResolvedSecurity;
   private readonly backend: Backend;
+  /** Launch configuration, kept so the browser can be relaunched after a crash. */
+  executablePath: string | null = null;
+  launchArgs: string[] = [];
+  headless = true;
+  /** Count of crash-triggered relaunches (diagnostics). */
+  relaunchCount = 0;
+
+  /**
+   * Kill the browser process (test/diagnostic hook). The next render
+   * relaunches it transparently via ensureBrowser().
+   */
+  async killBrowserForTest(): Promise<void> {
+    try {
+      await this.browser?.close();
+    } catch {
+      // already dead
+    }
+    this.browser = null;
+  }
 
   private constructor(backend: Backend, security: ResolvedSecurity) {
     this.backend = backend;
     this.security = security;
     this.fonts = new FontManager();
     this.limiter = new Limiter(security.maxConcurrency);
+  }
+
+  /**
+   * Start the browser if it is not running. Called at launch and again after
+   * a crash: Chromium processes die in long-lived servers, and a render
+   * should never fail permanently because one browser instance did.
+   */
+  private async ensureBrowser(): Promise<void> {
+    if (this.browser?.isConnected()) return;
+    if (!this.executablePath) throw new Error('Engine has no executable configured');
+    if (this.launching) return this.launching;
+    this.launching = (async () => {
+      const hadCrash = this.browser !== null;
+      this.browser = await chromium.launch({
+        executablePath: this.executablePath ?? undefined,
+        headless: this.headless,
+        args: this.launchArgs,
+      });
+      // A disconnected browser is transparently replaced on the next render.
+      this.browser.on('disconnected', () => {
+        if (!this.closed) this.relaunchCount++;
+      });
+      if (hadCrash) this.relaunchCount++;
+    })();
+    try {
+      await this.launching;
+    } finally {
+      this.launching = null;
+    }
   }
 
   static async launch(opts: LaunchOptions = {}): Promise<ONEXEngine> {
@@ -435,15 +547,25 @@ export class ONEXEngine {
           'ONEX deliberately does not download browsers on install.',
       );
     }
-    const safeArgs = validateArgs(opts.args ?? []);
+    // Root + AppArmor-restricted user namespaces make the Chromium sandbox
+    // crash at launch on many servers. Only an explicit opt-in allows
+    // --no-sandbox, and only for root processes (see SECURITY.md).
+    const rootNoSandbox = opts.allowInsecureSandboxForRoot === true && isRoot();
+    if (opts.allowInsecureSandboxForRoot === true && !isRoot()) {
+      throw new SecurityError(
+        'allowInsecureSandboxForRoot was set but the process is not running as root. ' +
+          'Run the service as a non-root user instead (see SECURITY.md).',
+        'ONEX_INSECURE_SANDBOX_MISUSE',
+      );
+    }
+    const safeArgs = validateArgs(opts.args ?? [], rootNoSandbox);
     const defaultArgs = ['--disable-dev-shm-usage'];
-    engine.browser = await chromium.launch({
-      executablePath: exe,
-      headless: opts.headless ?? true,
-      args: [...defaultArgs, ...safeArgs],
-    });
-    engine.context = await engine.browser.newContext();
-    engine.installResourcePolicy(engine.context, security);
+    if (rootNoSandbox) safeArgs.push('--no-sandbox');
+    engine.executablePath = exe;
+    engine.launchArgs = [...defaultArgs, ...safeArgs];
+    engine.headless = opts.headless ?? true;
+    engine.security = security;
+    await engine.ensureBrowser();
     return engine;
   }
 
@@ -503,29 +625,67 @@ export class ONEXEngine {
   /** Render a document (internal; called by ONEXDocument.toBuffer). */
   async renderInternal(doc: ONEXDocument, opts: RenderOptions): Promise<Buffer> {
     this.assertOpen();
-    if (!this.context) throw new Error('Engine has no browser context');
     await this.limiter.acquire();
     let page = null;
+    let context: BrowserContext | null = null;
     const timeout = this.security.timeoutMs;
     try {
-      page = await this.context.newPage();
+      // Crash recovery: relaunch the browser if the previous instance died.
+      await this.ensureBrowser();
+      // A fresh context per render keeps documents isolated (storage, cookies)
+      // while the warm browser itself is reused across renders.
+      context = await this.browser!.newContext();
+      this.installResourcePolicy(context, this.security);
+      page = await context.newPage();
       page.setDefaultTimeout(timeout);
 
       const url = doc.getUrl();
+      const waitUntil = (opts.waitUntil ?? 'load') as 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
       if (url) {
-        await page.goto(url, { waitUntil: 'load', timeout });
+        await page.goto(url, { waitUntil, timeout });
       } else {
         const html = doc.getHtml() ?? '';
         const lang = doc.getLanguage();
         const wrapped = ensureHtmlDoc(html, lang);
-        await page.setContent(wrapped, { waitUntil: 'load', timeout });
+        await page.setContent(wrapped, { waitUntil, timeout });
       }
 
-      // Inject registered fonts as @font-face rules (base64, family-named).
-      if (opts.injectFonts !== false) {
-        const css = this.buildFontFaceCss();
+      // Media emulation must be set before layout settles. Screen-first
+      // layouts (bills styled for displays) keep their @media screen CSS.
+      if (opts.emulateMedia) {
+        await page.emulateMedia({ media: opts.emulateMedia });
+      }
+
+      // Wait for pages that fetch data after load (spinner -> ready marker)
+      // BEFORE font injection: the fallback stack must alias the *final*
+      // DOM, not the loading placeholder.
+      if (opts.waitForSelector) {
+        await page.waitForSelector(opts.waitForSelector, { timeout });
+      }
+
+      // Inject fonts after the DOM settled: font parsing is async, and the
+      // computed-stack aliasing pass needs the real content in place.
+      const html = doc.getHtml() ?? '';
+      const wantFallback =
+        opts.fallbackFonts !== false &&
+        (opts.injectFonts !== false) &&
+        needsDevanagariFallback(html);
+      if (opts.injectFonts !== false || wantFallback) {
+        const registered = this.fonts.list().map((f) => ({
+          family: f.family,
+          weight: f.weight,
+          italic: f.italic,
+          bytes: this.fonts.fontBytes(f.id) as Buffer,
+          format: f.format,
+        })).filter((f) => f.bytes);
+        const css = buildFontInjectionCss(registered, {
+          devanagariFallback: wantFallback,
+          skipFallback: !wantFallback,
+        });
         if (css) {
           await page.addStyleTag({ content: css });
+          // The aliasing script must run as an evaluation, not CSS.
+          await page.evaluate(buildFallbackStackScript());
         }
       }
 
@@ -536,10 +696,79 @@ export class ONEXEngine {
         }, meta.title);
       }
 
+      // Wait for all images (logos, signatures, QR codes) to finish loading.
+      if (opts.waitForImages !== false) {
+        await page.evaluate(async () => {
+          const imgs = Array.from(document.images);
+          await Promise.all(
+            imgs.map((img) =>
+              img.complete && img.naturalWidth > 0
+                ? undefined
+                : new Promise<void>((res) => {
+                    img.addEventListener('load', () => res(), { once: true });
+                    img.addEventListener('error', () => res(), { once: true });
+                  }),
+            ),
+          );
+        });
+      }
+
+      // Re-encode oversized raster images before the snapshot. Invoice photos
+      // (storefront logos, signatures) are often 3000px camera JPEGs that
+      // bloat the PDF; Chromium re-rasterizes them at page scale anyway.
+      const maxDpi = opts.maxImageDpi ?? 200;
+      const quality = opts.imageQuality ?? 0.82;
+      if (maxDpi > 0) {
+        await page.evaluate(
+          async ({ dpi, q }) => {
+            const cmPerPx = 96 / 2.54 / dpi; // CSS px per cm at the target DPI
+            const jobs: Promise<void>[] = [];
+            for (const img of Array.from(document.images)) {
+              const w = img.naturalWidth;
+              const h = img.naturalHeight;
+              if (!w || !h) continue;
+              const rect = img.getBoundingClientRect();
+              // Rendered size in CSS px at 96dpi; cap the source resolution.
+              const maxW = Math.ceil(Math.max(rect.width, 1) * (dpi / 96) * 1.25);
+              const maxH = Math.ceil(Math.max(rect.height, 1) * (dpi / 96) * 1.25);
+              if (w <= maxW && h <= maxH) continue;
+              const scale = Math.min(maxW / w, maxH / h);
+              const isPng = (img.currentSrc || img.src || '').includes('image/png') || img.src.startsWith('data:image/png');
+              jobs.push(
+                new Promise<void>((res) => {
+                  const c = document.createElement('canvas');
+                  c.width = Math.max(1, Math.round(w * scale));
+                  c.height = Math.max(1, Math.round(h * scale));
+                  const ctx = c.getContext('2d');
+                  if (!ctx) return res();
+                  ctx.drawImage(img, 0, 0, c.width, c.height);
+                  // PNG with transparency stays PNG; everything else becomes JPEG.
+                  const type = isPng ? 'image/png' : 'image/jpeg';
+                  const url = c.toDataURL(type, type === 'image/jpeg' ? q : undefined);
+                  img.src = url;
+                  res();
+                }),
+              );
+            }
+            await Promise.all(jobs);
+            void cmPerPx;
+          },
+          { dpi: maxDpi, q: quality },
+        );
+      }
+
+      // Fonts parse asynchronously; the PDF snapshot must wait for them.
+      await page.evaluate(() => (document as Document & { fonts?: { ready: Promise<unknown> } }).fonts?.ready);
+
+      if (opts.extraWaitMs && opts.extraWaitMs > 0) {
+        await page.waitForTimeout(opts.extraWaitMs);
+      }
+
       const format = opts.format ?? 'A4';
       const size = opts.size ?? PAGE_FORMATS[format];
       const landscape = opts.landscape ?? false;
-      const margins = opts.margins ?? { top: 36, bottom: 36, left: 36, right: 36 };
+      // Invoices/bills are designed full-bleed: default margins are 0.
+      const margins = opts.margins ?? { top: 0, bottom: 0, left: 0, right: 0 };
 
       const pdfBuffer = await page.pdf({
         // Chromium accepts in/mm/px but rejects 'pt'; convert points → inches.
@@ -547,10 +776,10 @@ export class ONEXEngine {
         height: `${(size.height / 72).toFixed(3)}in`,
         landscape,
         margin: {
-          top: `${(margins.top / 72).toFixed(3)}in`,
-          bottom: `${(margins.bottom / 72).toFixed(3)}in`,
-          left: `${(margins.left / 72).toFixed(3)}in`,
-          right: `${(margins.right / 72).toFixed(3)}in`,
+          top: toChromiumLength(margins.top, 0),
+          bottom: toChromiumLength(margins.bottom, 0),
+          left: toChromiumLength(margins.left, 0),
+          right: toChromiumLength(margins.right, 0),
         },
         printBackground: opts.printBackground ?? true,
         preferCSSPageSize: opts.preferCSSPageSize ?? true,
@@ -558,6 +787,7 @@ export class ONEXEngine {
         headerTemplate: opts.headerTemplate,
         footerTemplate: opts.footerTemplate,
         tagged: opts.tagged ?? false,
+        scale: opts.scale && opts.scale > 0 && opts.scale <= 2 ? opts.scale : 1,
       });
 
       const bytes = Buffer.from(pdfBuffer);
@@ -577,23 +807,15 @@ export class ONEXEngine {
           // page already gone
         }
       }
+      if (context) {
+        try {
+          await context.close();
+        } catch {
+          // context already gone
+        }
+      }
       this.limiter.release();
     }
-  }
-
-  /** @font-face CSS for all registered fonts. */
-  private buildFontFaceCss(): string {
-    const parts: string[] = [];
-    for (const f of this.fonts.list()) {
-      const buf = this.fonts.fontBytes(f.id);
-      if (!buf) continue;
-      const b64 = buf.toString('base64');
-      const format = f.format === 'otf' ? 'opentype' : 'truetype';
-      parts.push(
-        `@font-face { font-family: "${f.family}"; src: url(data:font/${format};base64,${b64}) format("${format}"); font-weight: ${f.weight}; font-style: ${f.italic ? 'italic' : 'normal'}; }`,
-      );
-    }
-    return parts.join('\n');
   }
 
   /** Block network requests per the security policy (defense in depth). */
@@ -632,16 +854,10 @@ export class ONEXEngine {
     if (this.closed) return;
     this.closed = true;
     try {
-      await this.context?.close();
-    } catch {
-      // context may already be closed
-    }
-    try {
       await this.browser?.close();
     } catch {
       // browser may already be closed
     }
-    this.context = null;
     this.browser = null;
   }
 
@@ -658,6 +874,35 @@ function ensureHtmlDoc(html: string, lang: string | null): string {
     return html;
   }
   return `<!DOCTYPE html><html${lang ? ` lang="${lang}"` : ''}><head><meta charset="utf-8"></head><body>${html}</body></html>`;
+}
+
+const LENGTH_UNITS: Record<string, number> = {
+  pt: 1,
+  px: 0.75, // 96 CSS px per inch
+  in: 72,
+  mm: 72 / 25.4,
+  cm: 72 / 2.54,
+  pc: 12,
+};
+
+/**
+ * Convert a CSS length ("10mm", "36pt", "1in", "96px", or a bare number of
+ * points) to a Chromium page.pdf() margin string. 0 maps to "0" (full-bleed).
+ */
+function toChromiumLength(v: CssLength | undefined, fallbackPt: number): string {
+  if (v === undefined || v === null) return ptToInches(fallbackPt);
+  if (typeof v === 'number') return ptToInches(v);
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*(pt|px|in|mm|cm|pc)?\s*$/.exec(v);
+  if (!m) throw new Error(`Invalid CSS length: "${v}" (use e.g. "10mm", "36pt", "1in", "96px" or a number)`);
+  const n = parseFloat(m[1]);
+  const unit = m[2] ?? 'pt';
+  if (unit === 'px') return `${n}px`; // Chromium takes px directly
+  return ptToInches(n * LENGTH_UNITS[unit]);
+}
+
+function ptToInches(pt: number): string {
+  if (pt === 0) return '0';
+  return `${(pt / 72).toFixed(3)}in`;
 }
 
 /** Count "/Type /Page" (not /Pages) objects in the PDF bytes. */

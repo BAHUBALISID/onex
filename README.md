@@ -46,6 +46,29 @@ await doc.save("invoice.pdf");
 await engine.close();
 ```
 
+### Real-world invoice (async data + images + Hindi on a font-less server)
+
+```ts
+const engine = await ONEX.launch();
+const doc = await engine.createDocument();
+
+await doc.setContent(billHtml); // CSS asks for Inter/Arial; server has no Hindi fonts
+
+const buffer = await doc.toBuffer({
+  format: "A4",
+  optimize: "balanced",
+  waitForSelector: "#invoice",     // page fetches bill data after load
+  waitForImages: true,             // logo, signature, UPI QR fully loaded
+  margins: 0,                      // full-bleed bill layout (CSS units ok: "10mm")
+  emulateMedia: "screen",          // keep @media screen CSS
+  maxImageDpi: 150,                // re-encode oversized photos for WhatsApp
+});
+```
+
+Hindi renders even when `fc-list :lang=hi` is empty: ONEX bundles Noto Sans
+Devanagari (400/700) + Noto Sans (400/700) in `dist/fonts/` and injects them
+as unicode-range fallbacks appended to every computed font stack.
+
 ## Why ONEX is different
 
 | Concern | ONEX approach |
@@ -53,7 +76,7 @@ await engine.close();
 | Text shaping | Chromium/HarfBuzz: Indic conjuncts, Arabic joining, bidi — not reimplemented, verified |
 | Unicode data | Generated from official Unicode 16.0 UCD (scripts, grapheme breaks, emoji properties) |
 | Output size | Own optimizer: object-stream packing, duplicate-stream dedup, reachability pruning, recompression — **~17–21% smaller** than Chromium output, text stays searchable |
-| Package size | ~3 MB with one runtime dep (`playwright-core`); the browser stays out of the package |
+| Package size | ~3 MB + bundled Noto fonts (~1.7 MB) with one runtime dep (`playwright-core`); the browser stays out of the package |
 | Security | Fail-closed: file access off, SSRF blocked, unsafe browser switches refused |
 | Text integrity | `extractText()` verifies what actually got embedded (ToUnicode + /ActualText) |
 
@@ -73,6 +96,37 @@ await engine.close();
 await engine.fonts.register("./fonts/NotoSansDevanagari-Regular.ttf");
 engine.fonts.setFallback(["Noto Sans Devanagari", "Noto Sans Arabic"]);
 const report = await ONEX.inspectFont("./fonts/custom.ttf");  // coverage inspection
+```
+
+Bundled runtime fallbacks (no registration needed): Noto Sans Devanagari
+400/700 and Noto Sans 400/700 ship inside the package and are injected
+automatically for Devanagari content (`fallbackFonts: false` to disable).
+
+### Render options (Puppeteer/Playwright parity)
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `waitUntil` | `"load"` | `load` / `domcontentloaded` / `networkidle` / `commit` |
+| `waitForSelector` | — | wait for a ready-marker element (async data fetch) |
+| `waitForImages` | `true` | wait for all `<img>` loads (logo, QR, signature) |
+| `extraWaitMs` | `0` | extra fixed delay after all other waits |
+| `emulateMedia` | `"print"` | `"screen"` keeps screen CSS for screen-first layouts |
+| `scale` | `1` | CSS pixel scaling (max 2) |
+| `margins` | `0` | per-side CSS lengths: `"10mm"`, `"36pt"`, `"1in"`, `"96px"` or points |
+| `maxImageDpi` | `200` | re-encode oversized images down to this DPI (`0` disables) |
+| `imageQuality` | `0.82` | JPEG quality for re-encoded images |
+| `fallbackFonts` | `true` | inject bundled Devanagari/Latin fallbacks |
+
+### Server deployment notes
+
+- **Warm, crash-resilient browser**: one browser serves many renders (fresh
+  context per document); a crashed browser relaunches on the next render.
+- **Running as root (PM2 uid=0) on Ubuntu 23.10+?** `apparmor_restrict_unprivileged_userns=1`
+  makes Chromium crash at launch. Prefer a non-root service user; otherwise
+  pass `allowInsecureSandboxForRoot: true` (root-only, explicit opt-in —
+  never for untrusted content; see SECURITY.md).
+- Chrome discovery covers system installs, `ONEX_CHROME_PATH`, the Playwright
+  cache, and the Puppeteer cache (`~/.cache/puppeteer`).
 ```
 
 ### Security for untrusted input

@@ -50,9 +50,8 @@ await build({
 });
 
 // 2. CJS: bundle each entry (dependencies are just playwright-core, kept external).
-// No banner: the source never uses import.meta or require(), so a CJS bundle
-// needs no ESM shims — injecting them made the .cjs output un-parseable
-// under require() (SyntaxError: Cannot use import statement outside a module).
+// import.meta.url is the only import.meta use; shim it to a CJS-safe value so
+// bundled .cjs files stay parseable under require().
 for (const name of Object.keys(entries)) {
   await build({
     entryPoints: [path.join(root, entries[name])],
@@ -63,6 +62,7 @@ for (const name of Object.keys(entries)) {
     sourcemap: false,
     outfile: path.join(dist, 'cjs', name === 'index' ? 'index.cjs' : `${name}.cjs`),
     external: ['playwright-core'],
+    define: { 'import.meta.url': '__filename' },
   });
 }
 
@@ -77,15 +77,28 @@ await build({
   sourcemap: false,
   outfile: path.join(dist, 'cli.cjs'),
   external: ['playwright-core'],
+  define: { 'import.meta.url': '__filename' },
   banner: { js: '#!/usr/bin/env node' },
 });
 
 // 4. Types: tsc --emitDeclarationOnly
 execSync(`npx tsc -p "${root}/tsconfig.json"`, { stdio: 'inherit', cwd: root });
 
+// 5. Bundle runtime fonts into dist/fonts/ (Devanagari + Latin fallbacks).
+const fontsSrc = path.join(root, 'src', 'fonts', 'assets');
+const fontsOut = path.join(dist, 'fonts');
+fs.mkdirSync(fontsOut, { recursive: true });
+let fontCount = 0;
+for (const f of fs.readdirSync(fontsSrc)) {
+  if (f.endsWith('.ttf') || f.endsWith('.otf')) {
+    fs.copyFileSync(path.join(fontsSrc, f), path.join(fontsOut, f));
+    fontCount++;
+  }
+}
+
 // 5. Fix types outdir layout: tsconfig emits src/** -> dist/types/**
 // Move dist/types/{unicode,fonts,...} next to the root index.d.ts (they already are).
 console.log('\nbuild complete');
 const esmFiles = fs.readdirSync(path.join(dist, 'esm'), { recursive: true }).filter((f) => String(f).endsWith('.js')).length;
 const cjsFiles = fs.readdirSync(path.join(dist, 'cjs')).length;
-console.log(`esm modules: ${esmFiles}, cjs bundles: ${cjsFiles}`);
+console.log(`esm modules: ${esmFiles}, cjs bundles: ${cjsFiles}, bundled fonts: ${fontCount}`);

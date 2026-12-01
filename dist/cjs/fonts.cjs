@@ -20,9 +20,14 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 // src/fonts/index.ts
 var fonts_exports = {};
 __export(fonts_exports, {
+  BUNDLED_FONTS: () => BUNDLED_FONTS,
   FontManager: () => FontManager,
   FontParseError: () => FontParseError,
-  parseFont: () => parseFont
+  buildFallbackStackScript: () => buildFallbackStackScript,
+  buildFontInjectionCss: () => buildFontInjectionCss,
+  needsDevanagariFallback: () => needsDevanagariFallback,
+  parseFont: () => parseFont,
+  readBundledFont: () => readBundledFont
 });
 module.exports = __toCommonJS(fonts_exports);
 
@@ -733,9 +738,120 @@ var FontManager = class {
     };
   }
 };
+
+// src/fonts/runtime-fonts.ts
+var import_node_fs2 = require("node:fs");
+var import_node_path2 = require("node:path");
+var import_node_url = require("node:url");
+var BUNDLED_FONTS = [
+  {
+    file: "NotoSansDevanagari-Regular.ttf",
+    family: "Noto Sans Devanagari",
+    weight: 400,
+    style: "normal",
+    // Devanagari + Vedic extensions + Devanagari Extended.
+    unicodeRange: "U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+20B9, U+A830-A839"
+  },
+  {
+    file: "NotoSansDevanagari-Bold.ttf",
+    family: "Noto Sans Devanagari",
+    weight: 700,
+    style: "normal",
+    unicodeRange: "U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+20B9, U+A830-A839"
+  },
+  {
+    file: "NotoSans-Regular.ttf",
+    family: "Noto Sans",
+    weight: 400,
+    style: "normal",
+    unicodeRange: "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2190-21BB"
+  },
+  {
+    file: "NotoSans-Bold.ttf",
+    family: "Noto Sans",
+    weight: 700,
+    style: "normal",
+    unicodeRange: "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2190-21BB"
+  }
+];
+var DEVANAGARI_RE = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF]/;
+function fontsDir() {
+  const here = (0, import_node_path2.dirname)((0, import_node_url.fileURLToPath)(__filename));
+  for (const cand of [(0, import_node_path2.join)(here, "..", "..", "fonts"), (0, import_node_path2.join)(here, "..", "fonts"), (0, import_node_path2.join)(here, "fonts")]) {
+    if ((0, import_node_fs2.existsSync)(cand)) return cand;
+  }
+  return (0, import_node_path2.join)(here, "..", "fonts");
+}
+var fontCache = /* @__PURE__ */ new Map();
+function readBundledFont(file) {
+  const cached = fontCache.get(file);
+  if (cached) return cached;
+  try {
+    const buf = (0, import_node_fs2.readFileSync)((0, import_node_path2.join)(fontsDir(), file));
+    fontCache.set(file, buf);
+    return buf;
+  } catch {
+    return null;
+  }
+}
+function buildFontInjectionCss(registered, opts = {}) {
+  const parts = [];
+  for (const f of registered) {
+    const b64 = f.bytes.toString("base64");
+    const format = f.format === "otf" ? "opentype" : "truetype";
+    parts.push(
+      `@font-face { font-family: "${f.family}"; src: url(data:font/${format};base64,${b64}) format("${format}"); font-weight: ${f.weight}; font-style: ${f.italic ? "italic" : "normal"}; }`
+    );
+  }
+  if (opts.devanagariFallback !== false && !opts.skipFallback) {
+    for (const bf of BUNDLED_FONTS) {
+      const buf = readBundledFont(bf.file);
+      if (!buf) continue;
+      const b64 = buf.toString("base64");
+      parts.push(
+        `@font-face { font-family: "${bf.family}"; src: url(data:font/ttf;base64,${b64}) format("truetype"); font-weight: ${bf.weight}; font-style: ${bf.style}; unicode-range: ${bf.unicodeRange}; }`
+      );
+    }
+  }
+  return parts.join("\n");
+}
+function buildFallbackStackScript() {
+  return `(function () {
+  var FALLBACKS = 'Noto Sans Devanagari', LATIN = 'Noto Sans';
+  function apply(node) {
+    var cs = getComputedStyle(node);
+    var stack = cs.fontFamily || '';
+    if (stack.indexOf(FALLBACKS) !== -1) return;
+    node.style.fontFamily = stack + ', ' + FALLBACKS + ', ' + LATIN;
+  }
+  var els = document.querySelectorAll('*');
+  for (var i = 0; i < els.length; i++) {
+    if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
+  }
+  var mo = new MutationObserver(function (muts) {
+    for (var m = 0; m < muts.length; m++) {
+      for (var n = 0; n < muts[m].addedNodes.length; n++) {
+        var node = muts[m].addedNodes[n];
+        if (node.nodeType !== 1) continue;
+        if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE') continue;
+        apply(node);
+      }
+    }
+  });
+  mo.observe(document.documentElement, { childList: true, subtree: true });
+})();`;
+}
+function needsDevanagariFallback(html) {
+  return DEVANAGARI_RE.test(html);
+}
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  BUNDLED_FONTS,
   FontManager,
   FontParseError,
-  parseFont
+  buildFallbackStackScript,
+  buildFontInjectionCss,
+  needsDevanagariFallback,
+  parseFont,
+  readBundledFont
 });

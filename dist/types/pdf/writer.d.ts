@@ -1,4 +1,4 @@
-import { type PdfObject, type ParsedPdf } from './objects.js';
+import { type PdfObject, type PdfStream, type ParsedPdf } from './objects.js';
 /** Serialize a single object to PDF syntax. */
 export declare function serializeObject(obj: PdfObject): string;
 export interface WriteOptions {
@@ -16,4 +16,6 @@ export interface WriteResult {
  * object streams, recompressed streams, and an xref stream.
  */
 export declare function writePdf(parsed: ParsedPdf, opts?: WriteOptions): WriteResult;
+/** True when a stream's filter chain is already final binary image data. */
+export declare function isPassthroughFilter(stm: PdfStream): boolean;
 //# sourceMappingURL=writer.d.ts.map

@@ -1,5 +1,7 @@
 import { deflateSync } from "node:zlib";
 import {
+  isArray,
+  isName,
   isStream
 } from "./objects.js";
 import { decodeStream } from "./parser.js";
@@ -179,12 +181,48 @@ ${xrefOffset}
 function stmOf(o) {
   return o.object;
 }
+const RECOMPRESSIBLE_FILTERS = /* @__PURE__ */ new Set(["FlateDecode", "ASCIIHexDecode", "ASCII85Decode"]);
+function isPassthroughFilter(stm) {
+  const filter = stm.dict.map.get("Filter");
+  const names = [];
+  if (isName(filter)) names.push(filter.name);
+  else if (isArray(filter)) {
+    for (const it of filter.items) if (isName(it)) names.push(it.name);
+  }
+  if (names.length === 0) return false;
+  return names.some((n) => !RECOMPRESSIBLE_FILTERS.has(n));
+}
 function serializeStream(stm, level) {
+  if (isPassthroughFilter(stm)) {
+    const parts2 = [];
+    for (const [k, v] of stm.dict.map) {
+      if (k === "Length") continue;
+      parts2.push("/" + escapeName(k) + " " + serializeObject(v));
+    }
+    parts2.push(`/Length ${stm.raw.length}`);
+    const head2 = "<< " + parts2.join(" ") + " >>\nstream\n";
+    return Buffer.concat([
+      Buffer.from(head2, "latin1"),
+      stm.raw,
+      Buffer.from("\nendstream", "latin1")
+    ]);
+  }
   let data;
   try {
     data = decodeStream(stm.raw, stm.dict);
   } catch {
-    data = stm.raw;
+    const parts2 = [];
+    for (const [k, v] of stm.dict.map) {
+      if (k === "Length") continue;
+      parts2.push("/" + escapeName(k) + " " + serializeObject(v));
+    }
+    parts2.push(`/Length ${stm.raw.length}`);
+    const head2 = "<< " + parts2.join(" ") + " >>\nstream\n";
+    return Buffer.concat([
+      Buffer.from(head2, "latin1"),
+      stm.raw,
+      Buffer.from("\nendstream", "latin1")
+    ]);
   }
   const compressed = deflateSync(data, { level });
   const parts = [];
@@ -202,6 +240,7 @@ function serializeStream(stm, level) {
   ]);
 }
 export {
+  isPassthroughFilter,
   serializeObject,
   writePdf
 };
