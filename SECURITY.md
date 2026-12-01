@@ -1,44 +1,105 @@
-# ONEX Security Model
+<div align="center">
+  <img src="https://raw.githubusercontent.com/BAHUBALISID/onex/main/assets/onex-logo.png" alt="ONEX" width="120" />
+  <h1>ONEX Security Policy</h1>
+  <p><strong>Fail-closed defaults for rendering untrusted HTML and URLs on production servers.</strong></p>
+</div>
 
-ONEX renders **untrusted documents on servers** by design. Security is not an
-option flag — it is the default posture.
+---
 
-## Defaults (fail-closed)
+ONEX is engineered to render **untrusted HTML, templates, and external URLs** in multi-tenant server environments. Security controls are enabled by default rather than opt-in.
 
-| Control | Default |
-| --- | --- |
-| Local file access (`file://`, paths) | **denied** |
-| URL schemes | `https:` and `http:` only |
-| Private networks (SSRF) | **blocked** — loopback, 10/8, 172.16/12, 192.168/16, 169.254/16 (cloud metadata), `::1`, `0.0.0.0`, `localhost` |
-| Input size | 10 MiB |
-| Page count | 1000 |
-| Render timeout | 30 s |
-| Concurrency per engine | 4 |
-| Browser sandbox | **never disabled** — ONEX refuses `--no-sandbox`, `--disable-web-security`, `--remote-debugging-port` and friends at launch |
+## Default Security Posture (Fail-Closed)
 
-## Defense in depth
+| Control | Default Policy | Details |
+| --- | --- | --- |
+| **Local file access** | **Denied** (`allowFileAccess: false`) | `file://` URLs and local paths outside trusted roots are rejected |
+| **Allowed URL schemes** | `https:` and `http:` only | Blocks `file:`, `javascript:`, `data:` top-level navigations, and custom schemes |
+| **SSRF / Private networks** | **Blocked** (`blockPrivateNetwork: true`) | Blocks `localhost`, `*.localhost`, `*.local`, `*.internal`, `0.0.0.0`, `10.0.0.0/8`, `127.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (cloud metadata), `::`, `::1`, `fc00::/7`, `fe80::/10` |
+| **Input size limit** | **10 MiB** (`maxInputBytes`) | Rejects oversized HTML payloads before browser ingestion |
+| **Page limit** | **1000 pages** (`maxPages`) | Prevents unbounded page-generation DoS |
+| **Render timeout** | **30 seconds** (`timeoutMs`) | Enforced per render / live-page operation |
+| **Engine concurrency** | **4** (`maxConcurrency`) | Bounds active document rendering per engine |
+| **Browser sandbox** | **Always enforced** | Refuses unsafe Chromium flags at launch |
 
-1. **Launch-time switch denylist** — unsafe Chromium flags throw `SecurityError`.
-2. **Request routing** — every network request the page makes passes the same
-   URL policy (scheme, host allow/deny, private network block).
-3. **Path containment** — `checkFilePath` resolves `..` and requires paths to
-   sit inside caller-designated trusted roots.
-4. **Resource cleanup** — pages close in `finally`; engines close
-   idempotently; nothing survives `engine.close()`.
+---
 
-## Error codes
+## Defense-in-Depth Architecture
 
-`ONEX_SECURITY`, `ONEX_INVALID_URL`, `ONEX_FILE_ACCESS_DISABLED`,
-`ONEX_PATH_TRAVERSAL`, `ONEX_SCHEME_BLOCKED`, `ONEX_HOST_BLOCKED`,
-`ONEX_HOST_NOT_ALLOWED`, `ONEX_PRIVATE_NETWORK`, `ONEX_INPUT_TOO_LARGE`,
-`ONEX_TOO_MANY_PAGES`, `ONEX_UNSAFE_BROWSER_ARG`.
+1. **Launch-Time Switch Denylist**
+   ONEX refuses to start Chromium with flags that weaken process isolation or open remote debugging surfaces (`--no-sandbox`, `--disable-web-security`, `--allow-file-access-from-files`, `--remote-debugging-port`, `--remote-allow-origins`, `--disable-site-isolation-trials`, `--no-zygote`).
+2. **Per-Request Network Validation**
+   Every navigation and sub-resource request (`<img>`, `<script>`, CSS, XHR/fetch) is checked against the active URL policy (`allowedSchemes`, `allowedHosts`, `blockedHosts`, and `blockPrivateNetwork`) to prevent SSRF and DNS/host bypasses.
+3. **Strict Path Containment**
+   `checkFilePath()` canonicalizes paths (`path.resolve`) and verifies containment within explicitly approved roots before any local resource load.
+4. **Isolated Contexts & Clean Teardown**
+   Each document runs in an isolated `BrowserContext` (no shared cookies, cache, or storage). Contexts and pages close in `finally` blocks, and `engine.close()` tears down resources idempotently.
 
-## Enabling file access deliberately
+---
+
+## Configuring Trusted Access
+
+### Allow only specific external hosts
 
 ```ts
+import { ONEX } from "onex-pdf";
+
 const engine = await ONEX.launch({
-  security: { allowFileAccess: true, fileAccessRoot: "/srv/documents" },
+  security: {
+    allowedHosts: ["cdn.example.com", "assets.example.com"],
+    blockPrivateNetwork: true,
+    maxInputBytes: 5 * 1024 * 1024,
+    timeoutMs: 15_000,
+    maxConcurrency: 4,
+  },
 });
 ```
 
-`fileAccessRoot` confines all file loads to one directory tree.
+### Confine local file access to a single directory
+
+```ts
+const engine = await ONEX.launch({
+  security: {
+    allowFileAccess: true,
+    fileAccessRoot: "/srv/documents",
+  },
+});
+```
+
+### Root containers on Ubuntu 23.10+ (`AppArmor` userns restriction)
+
+On hosts where `kernel.apparmor_restrict_unprivileged_userns=1` blocks Chromium's user-namespace sandbox when running as `uid=0` (e.g., PM2 as `root`):
+
+- **Recommended:** Run the Node service under a dedicated non-root user.
+- **Trusted internal inputs only:** Pass `allowInsecureSandboxForRoot: true` to `ONEX.launch()`. Never enable this when rendering untrusted user HTML or URLs.
+
+---
+
+## Security Error Codes
+
+All policy violations throw `SecurityError` (`err.code`):
+
+| Code | Trigger |
+| --- | --- |
+| `ONEX_UNSAFE_BROWSER_ARG` | Forbidden Chromium CLI switch passed at launch |
+| `ONEX_INVALID_URL` | Malformed or unparseable URL |
+| `ONEX_FILE_ACCESS_DISABLED` | `file://` URL attempted while `allowFileAccess` is `false` |
+| `ONEX_PATH_TRAVERSAL` | File path resolves outside allowed roots |
+| `ONEX_SCHEME_BLOCKED` | URL scheme not in `allowedSchemes` |
+| `ONEX_HOST_BLOCKED` | Host matches `blockedHosts` |
+| `ONEX_HOST_NOT_ALLOWED` | Host missing from `allowedHosts` allowlist |
+| `ONEX_PRIVATE_NETWORK` | Host resolves to loopback, link-local, metadata, or RFC1918/ULA range |
+| `ONEX_INPUT_TOO_LARGE` | HTML payload exceeds `maxInputBytes` |
+| `ONEX_TOO_MANY_PAGES` | Document exceeds `maxPages` |
+| `ONEX_FILE_NOT_FOUND` / `ONEX_NOT_A_FILE` | Target local asset does not exist or is not a regular file |
+| `ONEX_SECURITY` | Generic security policy error |
+
+---
+
+## Reporting a Vulnerability
+
+If you discover a security vulnerability in ONEX, please do **not** open a public issue with exploit details. Instead, report it privately via [GitHub Security Advisories](https://github.com/BAHUBALISID/onex/security/advisories/new).
+
+Please include:
+- Affected version (`onex-pdf` / `@bahubalisid/onex-pdf`)
+- Minimal reproduction steps or HTML/config snippet
+- Expected vs. observed security behavior

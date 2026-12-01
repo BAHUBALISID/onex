@@ -1,6 +1,6 @@
 {
   "name": "onex-pdf",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "Universal lightweight multilingual PDF engine — Chromium rendering, Unicode 16 pipeline, font subsetting, and size optimization.",
   "type": "module",
   "main": "./dist/cjs/index.cjs",

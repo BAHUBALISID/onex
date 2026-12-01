@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.3
+Documentation and package release update.
+
+- Polished `README.md` with the ONEX brand logo, badges, and updated API/CLI guides.
+- Upgraded `SECURITY.md` with full default controls, defense-in-depth details, and complete `SecurityError` reference.
+
 ## 1.2.2
 Two user-reported invoice bugs fixed; suite 111/111.
 

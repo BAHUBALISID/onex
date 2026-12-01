@@ -9,9 +9,19 @@
 
   <p>
     <a href="https://www.npmjs.com/package/onex-pdf"><img src="https://img.shields.io/npm/v/onex-pdf?color=2563eb&label=npm" alt="npm version" /></a>
+    <a href="https://github.com/BAHUBALISID/onex/pkgs/npm/onex-pdf"><img src="https://img.shields.io/badge/GitHub%20Packages-1.2.3-1f6feb" alt="GitHub Packages" /></a>
     <a href="https://github.com/BAHUBALISID/onex/actions/workflows/ci.yml"><img src="https://github.com/BAHUBALISID/onex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen" alt="Node >= 18" />
+  </p>
+
+  <p>
+    <a href="#installation">Installation</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#live-page-interactive-api">Live-Page API</a> ·
+    <a href="#render--optimization-options">Options</a> ·
+    <a href="./SECURITY.md">Security</a> ·
+    <a href="./CHANGELOG.md">Changelog</a>
   </p>
 </div>
 
