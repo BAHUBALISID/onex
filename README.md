@@ -52,8 +52,7 @@ await engine.close();
 const engine = await ONEX.launch();
 const doc = await engine.createDocument();
 
-await doc.setContent(billHtml); // CSS asks for Inter/Arial; server has no Hindi fonts
-
+await doc.setContent(billHtml); 
 const buffer = await doc.toBuffer({
   format: "A4",
   optimize: "balanced",
