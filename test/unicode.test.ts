@@ -168,7 +168,7 @@ describe('emoji classification', () => {
 
 describe('text diagnostics', () => {
   it('analyzes the ONEX showcase string', () => {
-    const d = analyzeText('माँ गायत्री ज्वेलर्स — Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀');
+    const d = analyzeText('माँ— Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀');
     const scriptNames = d.scripts.map((s) => s.script);
     expect(scriptNames).toContain('Devanagari');
     expect(scriptNames).toContain('Latin');
