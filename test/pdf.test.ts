@@ -121,8 +121,9 @@ describe('merge', () => {
 });
 
 describe('normalizeForCompare', () => {
-  it('strips whitespace and NFKC-folds presentation forms', () => {
+  it('strips whitespace, control chars, and NFKC-folds presentation forms', () => {
     expect(normalizeForCompare('a b  c')).toBe('abc');
+    expect(normalizeForCompare('माँ\u0003गायत्री\u0003ज्वेलर्स')).toBe('माँगायत्रीज्वेलर्स');
     expect(normalizeForCompare('ﻡ')).toBe('م');
   });
 });

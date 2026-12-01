@@ -358,6 +358,7 @@ function extractPageText(parsed: ParsedPdf, page: PdfDict): string {
   }
   return result
     .replace(/\u0000/g, '')
+    .replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
     .replace(/[\n\r\t]|\s{2,}/g, ' ')
     .replace(/\s+([.,—₹])/g, '$1')
     .replace(/([।,])\s+/g, '$1 ')
@@ -367,7 +368,7 @@ function extractPageText(parsed: ParsedPdf, page: PdfDict): string {
 export function normalizeForCompare(text: string): string {
   return text
     .normalize('NFKC')
-    .replace(/\s+/g, '');
+    .replace(/[\s\u0000-\u001f]+/g, '');
 }
 
 function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> | null>): string {
