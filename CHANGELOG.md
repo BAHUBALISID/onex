@@ -59,7 +59,7 @@ drive before rendering — click, type, wait, intercept, screenshot — and
   live-page renders reuse the document's own page (no reload between
   `toBuffer()` calls — state survives double renders).
 
-## 1.1.1 ## 1.1.1 
+## 1.1.1 
 
 Deployment fixes for the ojaskarigar path (CommonJS backend + `setURL` +
 external QR images). Suite 89/89.
