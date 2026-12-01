@@ -127,7 +127,7 @@ transparently (`doc.wasRecovered` tells you it happened).
 ```ts
 await engine.fonts.register("./fonts/NotoSansDevanagari-Regular.ttf");
 engine.fonts.setFallback(["Noto Sans Devanagari", "Noto Sans Arabic"]);
-const report = await ONEX.inspectFont("./fonts/custom.ttf");  // coverage inspection
+const report = await ONEX.inspectFont("./fonts/custom.ttf"); 
 ```
 
 Bundled runtime fallbacks (no registration needed): Noto Sans Devanagari
