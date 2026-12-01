@@ -5,7 +5,7 @@
 ONEX renders **any language** — Hindi, Arabic, Urdu, Chinese, Japanese, Korean, Thai, Hebrew, emoji and 160+ more scripts — into small, valid, searchable PDFs, and optimizes them with its own PDF pipeline.
 
 ```
-"माँ गायत्र — Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳"
+"माँ गायत्री — Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳"
 ```
 renders with correct shaping, and extracts back **character-perfect**.
 
