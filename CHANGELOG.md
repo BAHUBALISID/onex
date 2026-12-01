@@ -1,6 +1,44 @@
 # Changelog
 
-## 1.1.1 (2026-12-01)
+## 1.2.0 (2026-12-01)
+
+Full Puppeteer-parity live-page API: documents are now interactive pages you
+drive before rendering — click, type, wait, intercept, screenshot — and
+`toBuffer()` prints exactly that state. Suite 107/107.
+
+- **Live pages**: every document owns a persistent page (isolated context).
+  Anything done through the API below is what lands in the PDF; one-shot
+  `setContent`/`setURL` documents behave exactly as before.
+- **Navigation**: `goto()`, `setContentLive()`, `reload()`, `goBack()`,
+  `goForward()`, `currentUrl()`, `bringToFront()`.
+- **Input**: `click()` (selector or point), `type()`, `fill()`, `focus()`,
+  `hover()`, `select()`, `check()/uncheck()`, `press()`, `setInputFiles()`,
+  mouse primitives (`mouseMove/Down/Up/Wheel`), `scrollBy()`.
+- **Queries**: `evaluate()`, `evalOnSelector()` ($eval), `content()`,
+  `title()`, `textContent()`.
+- **Waits**: `waitForSelector()` (attached/detached/visible/hidden),
+  `waitForFunction()`, `waitForNavigation()`, `waitForRequest()`,
+  `waitForResponse()`.
+- **Capture & injection**: `screenshot()` (png/jpeg, fullPage, clip),
+  `addStyleTag()`, `addScriptTag()`.
+- **Emulation**: `setViewport()`, `setUserAgent()`, `emulate()`
+  (locale/timezone/media), `emulateMediaType()`, `setOffline()`.
+- **Network & auth**: `setExtraHTTPHeaders()`, `setCookies()` / `cookies()`
+  / `clearCookies()`, `authenticate()` (HTTP basic), `blockUrls()`,
+  `interceptRequests()` (fulfill matching requests with custom bodies).
+- **Diagnostics**: `startConsoleCapture()` + `getConsoleCapture()` (console
+  messages and network requests with status/failure), `exposeFunction()`
+  (bridge Node callbacks into the page).
+- **Crash-resilient sessions**: a browser generation ("epoch") is tracked
+  per live page; if the browser dies mid-session, the next operation
+  relaunches it and replays the document origin (last URL or HTML)
+  transparently. `doc.wasRecovered` reports when this happened.
+- `pdf()` added as a Puppeteer-style alias of `toBuffer()`.
+- Render internals: one-shot renders keep fresh per-render contexts;
+  live-page renders reuse the document's own page (no reload between
+  `toBuffer()` calls — state survives double renders).
+
+## 1.1.1 (2026-12-01)## 1.1.1 (2026-12-01)
 
 Deployment fixes for the ojaskarigar path (CommonJS backend + `setURL` +
 external QR images). Suite 89/89.

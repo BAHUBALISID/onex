@@ -11,10 +11,25 @@
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import type { Browser, BrowserContext } from 'playwright-core';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { chromium } from 'playwright-core';
 import { FontManager, type FontInspectionReport, type RegisteredFont } from './fonts/index.js';
 import { buildFontInjectionCss, buildFallbackStackScript, needsDevanagariFallback } from './fonts/runtime-fonts.js';
+import { PagePool } from './engine/page-pool.js';
+import type {
+  OnexTarget,
+  GotoOptions,
+  ClickOptions,
+  TypeOptions,
+  PressOptions,
+  WaitSelectorOptions,
+  WaitForFunctionOptions,
+  ScreenshotOptions,
+  SetViewportOptions,
+  ConsoleMessage,
+  NetworkRequest,
+  KeyInput,
+} from './engine/document-options.js';
 import {
   checkFilePath,
   checkInputSize,
@@ -425,12 +440,13 @@ export class ONEXDocument {
     return extractText(bytes);
   }
 
-  /** Release per-document resources. */
+  /** Release per-document resources (including the live page, if any). */
   async close(): Promise<void> {
     this.closed = true;
     this.html = null;
     this.rawBytes = null;
     this.optimizedBytes = null;
+    await this.engine.pagePool.release(this);
   }
 
   private assertOpen(): void {
@@ -453,6 +469,528 @@ export class ONEXDocument {
   getMetadata(): DocumentMetadata {
     return { ...this.metadata };
   }
+
+  // ───────────────────────────────────────────────────────────────────────
+  // Live-page API (Puppeteer parity). Each method acquires the document's
+  // persistent page (creating or crash-recovering it as needed), applies
+  // the operation, and keeps the page alive for the next call. toBuffer()
+  // renders THIS page, so anything done here is what lands in the PDF.
+  // ───────────────────────────────────────────────────────────────────────
+
+  /** The live page handle backing this document (created on first use). */
+  private async livePage() {
+    if (this.closed) throw new Error('Document is closed');
+    const { live, recovered } = await this.engine.pagePool.acquire(this);
+    if (recovered) this.recoveredOnce = true;
+    live.page.setDefaultTimeout(this.security.timeoutMs);
+    return live;
+  }
+  private recoveredOnce = false;
+  /** True when a browser crash was transparently recovered for this doc. */
+  get wasRecovered(): boolean {
+    return this.recoveredOnce;
+  }
+
+  /** Navigate the live page to a URL (Puppeteer page.goto). */
+  async goto(url: string, opts: GotoOptions = {}): Promise<this> {
+    this.assertOpen();
+    if (typeof url !== 'string') throw new TypeError('goto expects a URL string');
+    checkUrl(url, this.security, 'document');
+    const live = await this.livePage();
+    const extra = await this.applyHttpHeaders(live.page, opts.headers);
+    await live.page.goto(url, {
+      waitUntil: (opts.waitUntil ?? 'load') as 'load',
+      timeout: opts.timeout ?? this.security.timeoutMs,
+    });
+    if (extra) await this.engine.pagePool.setOrigin(this, { kind: 'url', url, waitUntil: opts.waitUntil });
+    this.url = url;
+    this.html = null;
+    this.contentSet = true;
+    return this;
+  }
+
+  /** Replace the page content (Puppeteer page.setContent). */
+  async setContentLive(html: string, opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+    this.assertOpen();
+    if (typeof html !== 'string') throw new TypeError('setContentLive expects an HTML string');
+    checkInputSize(Buffer.byteLength(html, 'utf8'), this.security);
+    const live = await this.livePage();
+    await live.page.setContent(ensureHtmlDoc(html, this.language), {
+      waitUntil: (opts.waitUntil ?? 'load') as 'load',
+      timeout: this.security.timeoutMs,
+    });
+    this.engine.pagePool.setOrigin(this, { kind: 'html', html });
+    this.html = html;
+    this.url = null;
+    this.contentSet = true;
+    return this;
+  }
+
+  /** Click an element or point (Puppeteer page.click / page.mouse.click). */
+  async click(selector: OnexTarget, opts: ClickOptions = {}): Promise<this> {
+    const live = await this.livePage();
+    if (typeof selector === 'string') {
+      await live.page.click(selector, {
+        button: opts.button,
+        clickCount: opts.clickCount,
+        delay: opts.delay,
+        timeout: opts.timeout ?? this.security.timeoutMs,
+      });
+    } else {
+      await live.page.mouse.click(selector.x, selector.y, {
+        button: opts.button,
+        clickCount: opts.clickCount,
+        delay: opts.delay,
+      });
+    }
+    return this;
+  }
+
+  /** Type text into a focused element (Puppeteer page.type). */
+  async type(selector: string, text: string, opts: TypeOptions = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.type(selector, text, {
+      delay: opts.delay,
+      timeout: opts.timeout ?? this.security.timeoutMs,
+    });
+    return this;
+  }
+
+  /** Set an input's value directly (Puppeteer page.fill). */
+  async fill(selector: string, value: string, opts: { timeout?: number } = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.fill(selector, value, { timeout: opts.timeout ?? this.security.timeoutMs });
+    return this;
+  }
+
+  /** Focus an element (Puppeteer page.focus). */
+  async focus(selector: string, opts: { timeout?: number } = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.focus(selector, { timeout: opts.timeout ?? this.security.timeoutMs });
+    return this;
+  }
+
+  /** Hover an element (Puppeteer page.hover). */
+  async hover(selector: string, opts: { timeout?: number } = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.hover(selector, { timeout: opts.timeout ?? this.security.timeoutMs });
+    return this;
+  }
+
+  /** Select option(s) in a <select> (Puppeteer page.select). */
+  async select(selector: string, ...values: string[]): Promise<string[]> {
+    const live = await this.livePage();
+    return live.page.selectOption(selector, values.length === 1 ? values[0] : values);
+  }
+
+  /** Check / uncheck a checkbox or radio (Puppeteer page.check/uncheck). */
+  async check(selector: string, checked = true, opts: { timeout?: number } = {}): Promise<this> {
+    const live = await this.livePage();
+    if (checked) await live.page.check(selector, { timeout: opts.timeout ?? this.security.timeoutMs });
+    else await live.page.uncheck(selector, { timeout: opts.timeout ?? this.security.timeoutMs });
+    return this;
+  }
+
+  /** Press a key or key combo, e.g. 'Enter', 'Control+A' (Puppeteer page.press). */
+  async press(key: KeyInput, opts: PressOptions = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.keyboard.press(key, { delay: opts.delay });
+    return this;
+  }
+
+  /** Press-and-hold, move, release (Puppeteer page.mouse API). */
+  async mouseMove(x: number, y: number): Promise<this> {
+    const live = await this.livePage();
+    await live.page.mouse.move(x, y);
+    return this;
+  }
+  async mouseDown(): Promise<this> {
+    const live = await this.livePage();
+    await live.page.mouse.down();
+    return this;
+  }
+  async mouseUp(): Promise<this> {
+    const live = await this.livePage();
+    await live.page.mouse.up();
+    return this;
+  }
+  async mouseWheel(deltaX: number, deltaY: number): Promise<this> {
+    const live = await this.livePage();
+    await live.page.mouse.wheel(deltaX, deltaY);
+    return this;
+  }
+
+  /** Scroll the page (window.scrollBy). */
+  async scrollBy(x: number, y: number): Promise<this> {
+    const live = await this.livePage();
+    await live.page.evaluate(([dx, dy]) => window.scrollBy(dx, dy), [x, y]);
+    return this;
+  }
+
+  /** Run a function in the page (Puppeteer page.evaluate). */
+  async evaluate<T = unknown>(fn: string | ((arg: unknown) => unknown | Promise<unknown>), arg?: unknown): Promise<T> {
+    const live = await this.livePage();
+    if (typeof fn === 'string') return live.page.evaluate<T>(fn as string);
+    return live.page.evaluate<T, unknown>(fn as (arg: unknown) => T | Promise<T>, arg);
+  }
+
+  /** Evaluate inside an element's context (Puppeteer page.$eval). */
+  async evalOnSelector<T = unknown>(selector: string, fn: string | ((el: Element, arg: unknown) => unknown), arg?: unknown): Promise<T> {
+    const live = await this.livePage();
+    if (typeof fn === 'string') return live.page.$eval<T>(selector, fn as string, arg);
+    return live.page.$eval<T, unknown>(selector, fn as (el: Element, arg: unknown) => T, arg);
+  }
+
+  /** Wait for a selector to reach a state (Puppeteer page.waitForSelector). */
+  async waitForSelector(selector: string, opts: WaitSelectorOptions = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.waitForSelector(selector, {
+      state: opts.state,
+      timeout: opts.timeout ?? this.security.timeoutMs,
+    });
+    return this;
+  }
+
+  /** Wait until the predicate is truthy in the page (Puppeteer page.waitForFunction). */
+  async waitForFunction(
+    fn: string | (() => boolean | Promise<boolean>) | ((arg: unknown) => boolean | Promise<boolean>),
+    opts: WaitForFunctionOptions = {},
+    arg?: unknown,
+  ): Promise<this> {
+    const live = await this.livePage();
+    await live.page.waitForFunction(fn as () => boolean | Promise<boolean>, arg, {
+      polling: opts.polling,
+      timeout: opts.timeout ?? this.security.timeoutMs,
+    });
+    return this;
+  }
+
+  /** Wait for a navigation (Puppeteer page.waitForNavigation). */
+  async waitForNavigation(opts: { timeout?: number; waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.waitForNavigation({
+      timeout: opts.timeout ?? this.security.timeoutMs,
+      waitUntil: (opts.waitUntil ?? 'load') as 'load',
+    });
+    return this;
+  }
+
+  /** Wait for a request matching a URL pattern (Puppeteer page.waitForRequest). */
+  async waitForRequest(pattern: string | RegExp, opts: { timeout?: number } = {}): Promise<{ url: string; method: string }> {
+    const live = await this.livePage();
+    const req = await live.page.waitForRequest(pattern, { timeout: opts.timeout ?? this.security.timeoutMs });
+    return { url: req.url(), method: req.method() };
+  }
+
+  /** Wait for a response matching a URL pattern (Puppeteer page.waitForResponse). */
+  async waitForResponse(pattern: string | RegExp, opts: { timeout?: number } = {}): Promise<{ url: string; status: number; body: () => Promise<string> }> {
+    const live = await this.livePage();
+    const res = await live.page.waitForResponse(pattern, { timeout: opts.timeout ?? this.security.timeoutMs });
+    return { url: res.url(), status: res.status(), body: () => res.body().then((b) => b.toString('utf8')) };
+  }
+
+  /** Take a screenshot of the live page (Puppeteer page.screenshot). */
+  async screenshot(opts: ScreenshotOptions = {}): Promise<Buffer> {
+    const live = await this.livePage();
+    const buf = await live.page.screenshot({
+      fullPage: opts.fullPage,
+      type: opts.type,
+      quality: opts.quality,
+      clip: opts.clip,
+      omitBackground: opts.omitBackground,
+    });
+    return Buffer.from(buf);
+  }
+
+  /** Current DOM serialization (Puppeteer page.content). */
+  async content(): Promise<string> {
+    const live = await this.livePage();
+    return live.page.content();
+  }
+
+  /** Document title (Puppeteer page.title). */
+  async title(): Promise<string> {
+    const live = await this.livePage();
+    return live.page.title();
+  }
+
+  /** Visible body text (Puppeteer-adjacent; handy for assertions). */
+  async textContent(): Promise<string> {
+    const live = await this.livePage();
+    return live.page.evaluate(() => document.body?.innerText ?? '');
+  }
+
+  /** Inject a <style> tag (Puppeteer page.addStyleTag). */
+  async addStyleTag(css: { content?: string; url?: string } | string): Promise<this> {
+    const live = await this.livePage();
+    const content = typeof css === 'string' ? css : css.content;
+    const url = typeof css === 'string' ? undefined : css.url;
+    if (content !== undefined) await live.page.addStyleTag({ content });
+    else if (url) await live.page.addStyleTag({ url });
+    return this;
+  }
+
+  /** Inject a <script> tag (Puppeteer page.addScriptTag). */
+  async addScriptTag(js: { content?: string; url?: string } | string): Promise<this> {
+    const live = await this.livePage();
+    const content = typeof js === 'string' ? js : js.content;
+    const url = typeof js === 'string' ? undefined : js.url;
+    if (content !== undefined) await live.page.addScriptTag({ content });
+    else if (url) await live.page.addScriptTag({ url });
+    return this;
+  }
+
+  /** Set the viewport (Puppeteer page.setViewport). */
+  async setViewport(viewport: SetViewportOptions): Promise<this> {
+    const live = await this.livePage();
+    await live.page.setViewportSize({
+      width: viewport.width,
+      height: viewport.height,
+    });
+    return this;
+  }
+
+  /** Override the user agent (Puppeteer page.setUserAgent). */
+  async setUserAgent(ua: string): Promise<this> {
+    const live = await this.livePage();
+    await live.page.setExtraHTTPHeaders({ 'user-agent': ua }).catch(() => undefined);
+    await live.context.setExtraHTTPHeaders({ 'User-Agent': ua });
+    return this;
+  }
+
+  /** Emulate a locale and timezone (Puppeteer page.emulate). */
+  async emulate(options: { locale?: string; timezoneId?: string; media?: 'screen' | 'print' }): Promise<this> {
+    const live = await this.livePage();
+    if (options.locale) {
+      await live.page.addInitScript(
+        (locale) => {
+          try { Object.defineProperty(navigator, 'language', { get: () => locale }); } catch { /* best-effort */ }
+        },
+        options.locale,
+      ).catch(() => undefined);
+    }
+    if (options.timezoneId) {
+      // Timezone can only be set at context creation in playwright-core; a
+      // new context would lose page state, so this is best-effort via CDP.
+      try {
+        const cdp = await live.context.newCDPSession(live.page);
+        await cdp.send('Emulation.setTimezoneOverride', { timezoneId: options.timezoneId });
+        await cdp.detach();
+      } catch {
+        // best-effort: unsupported timezone or CDP blocked
+      }
+    }
+    if (options.media) await live.page.emulateMedia({ media: options.media });
+    return this;
+  }
+
+  /** Go offline / online (Puppeteer page.setOfflineMode). */
+  async setOffline(offline: boolean): Promise<this> {
+    const live = await this.livePage();
+    await live.context.setOffline(offline);
+    return this;
+  }
+
+  /** Set extra HTTP headers for every request (Puppeteer page.setExtraHTTPHeaders). */
+  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<this> {
+    const live = await this.livePage();
+    await live.context.setExtraHTTPHeaders(headers);
+    return this;
+  }
+
+  /** Apply headers to a single navigation when the pool page is fresh. */
+  private async applyHttpHeaders(page: Page, headers?: Record<string, string>): Promise<boolean> {
+    if (!headers) return false;
+    await page.setExtraHTTPHeaders(headers);
+    return true;
+  }
+
+  /** Cookies (Puppeteer page.cookies / page.setCookie). */
+  async cookies(urls?: string | string[]): Promise<{ name: string; value: string; domain: string; path: string; expires?: number; httpOnly?: boolean; secure?: boolean; sameSite?: string }[]> {
+    const live = await this.livePage();
+    const cookies = await live.context.cookies(urls ? (Array.isArray(urls) ? urls : [urls]) : undefined);
+    return cookies.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      expires: c.expires,
+      httpOnly: c.httpOnly,
+      secure: c.secure,
+      sameSite: c.sameSite as string | undefined,
+    }));
+  }
+
+  async setCookies(cookies: { name: string; value: string; url?: string; domain?: string; path?: string }[]): Promise<this> {
+    const live = await this.livePage();
+    await live.context.addCookies(
+      cookies.map((c) => ({
+        name: c.name,
+        value: c.value,
+        url: c.url,
+        domain: c.domain,
+        path: c.path,
+      })),
+    );
+    return this;
+  }
+
+  async clearCookies(): Promise<this> {
+    const live = await this.livePage();
+    await live.context.clearCookies();
+    return this;
+  }
+
+  /** HTTP basic authentication for the next navigation (Puppeteer page.authenticate). */
+  async authenticate(credentials: { username: string; password: string } | null): Promise<this> {
+    const live = await this.livePage();
+    await live.context.setHTTPCredentials(credentials ?? null).catch(() => undefined);
+    return this;
+  }
+
+  /** Block URL patterns at the network layer (ad/analytics/asset filtering). */
+  async blockUrls(patterns: (string | RegExp)[]): Promise<this> {
+    const live = await this.livePage();
+    // Unregister any previous document-level route so re-routing stacks up.
+    await live.page.unroute('**/*').catch(() => undefined);
+    await live.page.route('**/*', (route) => {
+      const url = route.request().url();
+      const blocked = patterns.some((p) => (typeof p === 'string' ? url.includes(p) : p.test(url)));
+      if (blocked) return route.abort();
+      return route.continue();
+    });
+    return this;
+  }
+
+  /** Intercept and rewrite requests matching patterns (Puppeteer page.setRequestInterception). */
+  async interceptRequests(
+    patterns: (string | RegExp)[],
+    handler: (url: string, method: string) => { body?: string; contentType?: string; status?: number } | null,
+  ): Promise<this> {
+    const live = await this.livePage();
+    // Replace any previous document-level route (page-level routes must not
+    // stack with the engine security policy — it stays on the context).
+    await live.page.unroute('**/*').catch(() => undefined);
+    await live.page.route('**/*', (route) => {
+      const url = route.request().url();
+      const matched = patterns.some((p) => (typeof p === 'string' ? url.includes(p) : p.test(url)));
+      if (matched) {
+        const result = handler(url, route.request().method());
+        if (result) {
+          return route.fulfill({
+            status: result.status ?? 200,
+            contentType: result.contentType ?? 'application/json',
+            body: result.body ?? '',
+          });
+        }
+      }
+      return route.continue();
+    });
+    return this;
+  }
+
+  /** Captured console messages since listening started. */
+  async startConsoleCapture(): Promise<this> {
+    const live = await this.livePage();
+    if (this.consoleCapture) return this;
+    this.consoleCapture = { messages: [], requestLog: [] };
+    live.page.on('console', (msg) => {
+      this.consoleCapture?.messages.push({
+        type: msg.type() as ConsoleMessage['type'],
+        text: msg.text(),
+        location: msg.location() as ConsoleMessage['location'],
+      });
+    });
+    live.page.on('request', (req) => {
+      this.consoleCapture?.requestLog.push({
+        url: req.url(),
+        method: req.method(),
+        resourceType: req.resourceType(),
+        status: null,
+        failure: null,
+      });
+    });
+    live.page.on('requestfailed', (req) => {
+      const entry = this.consoleCapture?.requestLog.find((r) => r.url === req.url() && r.status === null);
+      if (entry) entry.failure = req.failure()?.errorText ?? 'failed';
+    });
+    live.page.on('response', (res) => {
+      const entry = this.consoleCapture?.requestLog.find((r) => r.url === res.url() && r.status === null);
+      if (entry) entry.status = res.status();
+    });
+    return this;
+  }
+
+  /** Snapshot of captured console messages and network requests. */
+  getConsoleCapture(): { messages: ConsoleMessage[]; requests: NetworkRequest[] } {
+    if (!this.consoleCapture) return { messages: [], requests: [] };
+    return { messages: [...this.consoleCapture.messages], requests: [...this.consoleCapture.requestLog] };
+  }
+
+  /** Expose a Node callback to the page as window[name] (Puppeteer page.exposeFunction). */
+  async exposeFunction(name: string, callback: (...args: unknown[]) => unknown): Promise<this> {
+    const live = await this.livePage();
+    await live.page.exposeFunction(name, (...args: unknown[]) => callback(...args));
+    return this;
+  }
+
+  /** Open a file chooser on the live page (Puppeteer page.waitForFileChooser). */
+  async setInputFiles(selector: string, files: { name: string; mimeType: string; buffer: Buffer }[]): Promise<this> {
+    const live = await this.livePage();
+    await live.page.setInputFiles(
+      selector,
+      files.map((f) => ({ name: f.name, mimeType: f.mimeType, buffer: f.buffer })),
+    );
+    return this;
+  }
+
+  /** Emulate print media before the next toBuffer() ( Puppeteer page.emulateMediaType('print')). */
+  async emulateMediaType(media: 'screen' | 'print' | null): Promise<this> {
+    const live = await this.livePage();
+    await live.page.emulateMedia({ media: media ?? undefined });
+    return this;
+  }
+
+  /** Current page URL after live navigation. */
+  async currentUrl(): Promise<string> {
+    const live = await this.livePage();
+    return live.page.url();
+  }
+
+  /** Reload the live page (Puppeteer page.reload). */
+  async reload(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.reload({ waitUntil: (opts.waitUntil ?? 'load') as 'load' });
+    return this;
+  }
+
+  /** Go back in history (Puppeteer page.goBack). */
+  async goBack(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.goBack({ waitUntil: (opts.waitUntil ?? 'load') as 'load' });
+    return this;
+  }
+
+  /** Go forward in history (Puppeteer page.goForward). */
+  async goForward(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+    const live = await this.livePage();
+    await live.page.goForward({ waitUntil: (opts.waitUntil ?? 'load') as 'load' });
+    return this;
+  }
+
+  /** Bring the page to front (multi-document setups). */
+  async bringToFront(): Promise<this> {
+    const live = await this.livePage();
+    await live.page.bringToFront();
+    return this;
+  }
+
+  /** Puppeteer-style alias of toBuffer(). */
+  async pdf(opts: RenderOptions = {}): Promise<Buffer> {
+    return this.toBuffer(opts);
+  }
+
+  private consoleCapture: { messages: ConsoleMessage[]; requestLog: NetworkRequest[] } | null = null;
 }
 
 function stripHtml(html: string): string {
@@ -481,6 +1019,10 @@ export class ONEXEngine {
   headless = true;
   /** Count of crash-triggered relaunches (diagnostics). */
   relaunchCount = 0;
+  /** Monotonic browser generation; bumped on every (re)launch. */
+  private epochValue = 0;
+  /** Live pages for documents using the interactive API. */
+  readonly pagePool: PagePool;
 
   /**
    * Kill the browser process (test/diagnostic hook). The next render
@@ -500,6 +1042,29 @@ export class ONEXEngine {
     this.security = security;
     this.fonts = new FontManager();
     this.limiter = new Limiter(security.maxConcurrency);
+    // The pool host stays live-bound to this engine: the epoch getter must
+    // read the CURRENT generation, not the value at construction time.
+    const engine = this;
+    this.pagePool = new PagePool({
+      get epoch() {
+        return engine.epochValue;
+      },
+      ensureBrowser: () => engine.ensureBrowser(),
+      newDocumentContext: () => engine.newDocumentContext(),
+    });
+  }
+
+  /** Current browser generation (bumped on every relaunch). */
+  get epoch(): number {
+    return this.epochValue;
+  }
+
+  /** Fresh, isolated context for a document (resource policy installed). */
+  async newDocumentContext(): Promise<BrowserContext> {
+    await this.ensureBrowser();
+    const context = await this.browser!.newContext();
+    this.installResourcePolicy(context, this.security);
+    return context;
   }
 
   /**
@@ -518,6 +1083,8 @@ export class ONEXEngine {
         headless: this.headless,
         args: this.launchArgs,
       });
+      // New generation: pooled pages from the dead browser are stale now.
+      this.epochValue++;
       // A disconnected browser is transparently replaced on the next render.
       this.browser.on('disconnected', () => {
         if (!this.closed) this.relaunchCount++;
@@ -626,22 +1193,41 @@ export class ONEXEngine {
   async renderInternal(doc: ONEXDocument, opts: RenderOptions): Promise<Buffer> {
     this.assertOpen();
     await this.limiter.acquire();
-    let page = null;
-    let context: BrowserContext | null = null;
+    let ownedContext: BrowserContext | null = null;
+    let reusedLive = false;
+    let renderPage: Page | null = null;
     const timeout = this.security.timeoutMs;
     try {
-      // Crash recovery: relaunch the browser if the previous instance died.
-      await this.ensureBrowser();
-      // A fresh context per render keeps documents isolated (storage, cookies)
-      // while the warm browser itself is reused across renders.
-      context = await this.browser!.newContext();
-      this.installResourcePolicy(context, this.security);
-      page = await context.newPage();
-      page.setDefaultTimeout(timeout);
+      // Live-page documents (goto/click/… already used) render THEIR page;
+      // one-shot documents (setContent/setURL only) get a scratch page that
+      // is torn down after the render, as before.
+      const pooled = this.pagePool.peek(doc);
+      let page: Page;
+      if (pooled && pooled.epoch === this.epochValue) {
+        page = pooled.page;
+        reusedLive = true;
+      } else {
+        // Crash recovery: relaunch the browser if the previous instance died.
+        await this.ensureBrowser();
+        // A fresh context per render keeps documents isolated (storage,
+        // cookies) while the warm browser itself is reused across renders.
+        ownedContext = await this.browser!.newContext();
+        this.installResourcePolicy(ownedContext, this.security);
+        page = await ownedContext.newPage();
+        page.setDefaultTimeout(timeout);
+      }
+      renderPage = page;
 
       const url = doc.getUrl();
       const waitUntil = (opts.waitUntil ?? 'load') as 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
-      if (url) {
+      if (reusedLive) {
+        // The live page is already where the user put it; nothing to load.
+        // Only a URL document that was never navigated (setURL without goto)
+        // needs its initial navigation here.
+        if (url && page.url() === 'about:blank') {
+          await page.goto(url, { waitUntil, timeout });
+        }
+      } else if (url) {
         await page.goto(url, { waitUntil, timeout });
       } else {
         const html = doc.getHtml() ?? '';
@@ -833,18 +1419,21 @@ export class ONEXEngine {
       }
       return bytes;
     } finally {
-      if (page) {
-        try {
-          await page.close();
-        } catch {
-          // page already gone
+      if (!reusedLive) {
+        // One-shot scratch page: close it.
+        if (renderPage) {
+          try {
+            await renderPage.close();
+          } catch {
+            // page already gone
+          }
         }
-      }
-      if (context) {
-        try {
-          await context.close();
-        } catch {
-          // context already gone
+        if (ownedContext) {
+          try {
+            await ownedContext.close();
+          } catch {
+            // context already gone
+          }
         }
       }
       this.limiter.release();
@@ -886,6 +1475,7 @@ export class ONEXEngine {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    await this.pagePool.releaseAll();
     try {
       await this.browser?.close();
     } catch {

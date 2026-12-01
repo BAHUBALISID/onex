@@ -1,4 +1,7 @@
+import type { BrowserContext } from 'playwright-core';
 import { FontManager, type FontInspectionReport, type RegisteredFont } from './fonts/index.js';
+import { PagePool } from './engine/page-pool.js';
+import type { OnexTarget, GotoOptions, ClickOptions, TypeOptions, PressOptions, WaitSelectorOptions, WaitForFunctionOptions, ScreenshotOptions, SetViewportOptions, ConsoleMessage, NetworkRequest, KeyInput } from './engine/document-options.js';
 import { SecurityError, type ResolvedSecurity, type SecurityOptions } from './security.js';
 import { optimizePdf, type OptimizeReport, type OptimizationLevel } from './optimize/index.js';
 import { inspectPdf, validatePdf, extractText, type PdfInspection, type ValidationResult } from './inspect/index.js';
@@ -155,7 +158,7 @@ export declare class ONEXDocument {
     validate(): Promise<ValidationResult>;
     /** Extract text (integrity verification). */
     extractText(): Promise<string[]>;
-    /** Release per-document resources. */
+    /** Release per-document resources (including the live page, if any). */
     close(): Promise<void>;
     private assertOpen;
     private assertContent;
@@ -163,6 +166,178 @@ export declare class ONEXDocument {
     getUrl(): string | null;
     getLanguage(): string | null;
     getMetadata(): DocumentMetadata;
+    /** The live page handle backing this document (created on first use). */
+    private livePage;
+    private recoveredOnce;
+    /** True when a browser crash was transparently recovered for this doc. */
+    get wasRecovered(): boolean;
+    /** Navigate the live page to a URL (Puppeteer page.goto). */
+    goto(url: string, opts?: GotoOptions): Promise<this>;
+    /** Replace the page content (Puppeteer page.setContent). */
+    setContentLive(html: string, opts?: {
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
+    }): Promise<this>;
+    /** Click an element or point (Puppeteer page.click / page.mouse.click). */
+    click(selector: OnexTarget, opts?: ClickOptions): Promise<this>;
+    /** Type text into a focused element (Puppeteer page.type). */
+    type(selector: string, text: string, opts?: TypeOptions): Promise<this>;
+    /** Set an input's value directly (Puppeteer page.fill). */
+    fill(selector: string, value: string, opts?: {
+        timeout?: number;
+    }): Promise<this>;
+    /** Focus an element (Puppeteer page.focus). */
+    focus(selector: string, opts?: {
+        timeout?: number;
+    }): Promise<this>;
+    /** Hover an element (Puppeteer page.hover). */
+    hover(selector: string, opts?: {
+        timeout?: number;
+    }): Promise<this>;
+    /** Select option(s) in a <select> (Puppeteer page.select). */
+    select(selector: string, ...values: string[]): Promise<string[]>;
+    /** Check / uncheck a checkbox or radio (Puppeteer page.check/uncheck). */
+    check(selector: string, checked?: boolean, opts?: {
+        timeout?: number;
+    }): Promise<this>;
+    /** Press a key or key combo, e.g. 'Enter', 'Control+A' (Puppeteer page.press). */
+    press(key: KeyInput, opts?: PressOptions): Promise<this>;
+    /** Press-and-hold, move, release (Puppeteer page.mouse API). */
+    mouseMove(x: number, y: number): Promise<this>;
+    mouseDown(): Promise<this>;
+    mouseUp(): Promise<this>;
+    mouseWheel(deltaX: number, deltaY: number): Promise<this>;
+    /** Scroll the page (window.scrollBy). */
+    scrollBy(x: number, y: number): Promise<this>;
+    /** Run a function in the page (Puppeteer page.evaluate). */
+    evaluate<T = unknown>(fn: string | ((arg: unknown) => unknown | Promise<unknown>), arg?: unknown): Promise<T>;
+    /** Evaluate inside an element's context (Puppeteer page.$eval). */
+    evalOnSelector<T = unknown>(selector: string, fn: string | ((el: Element, arg: unknown) => unknown), arg?: unknown): Promise<T>;
+    /** Wait for a selector to reach a state (Puppeteer page.waitForSelector). */
+    waitForSelector(selector: string, opts?: WaitSelectorOptions): Promise<this>;
+    /** Wait until the predicate is truthy in the page (Puppeteer page.waitForFunction). */
+    waitForFunction(fn: string | (() => boolean | Promise<boolean>) | ((arg: unknown) => boolean | Promise<boolean>), opts?: WaitForFunctionOptions, arg?: unknown): Promise<this>;
+    /** Wait for a navigation (Puppeteer page.waitForNavigation). */
+    waitForNavigation(opts?: {
+        timeout?: number;
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
+    }): Promise<this>;
+    /** Wait for a request matching a URL pattern (Puppeteer page.waitForRequest). */
+    waitForRequest(pattern: string | RegExp, opts?: {
+        timeout?: number;
+    }): Promise<{
+        url: string;
+        method: string;
+    }>;
+    /** Wait for a response matching a URL pattern (Puppeteer page.waitForResponse). */
+    waitForResponse(pattern: string | RegExp, opts?: {
+        timeout?: number;
+    }): Promise<{
+        url: string;
+        status: number;
+        body: () => Promise<string>;
+    }>;
+    /** Take a screenshot of the live page (Puppeteer page.screenshot). */
+    screenshot(opts?: ScreenshotOptions): Promise<Buffer>;
+    /** Current DOM serialization (Puppeteer page.content). */
+    content(): Promise<string>;
+    /** Document title (Puppeteer page.title). */
+    title(): Promise<string>;
+    /** Visible body text (Puppeteer-adjacent; handy for assertions). */
+    textContent(): Promise<string>;
+    /** Inject a <style> tag (Puppeteer page.addStyleTag). */
+    addStyleTag(css: {
+        content?: string;
+        url?: string;
+    } | string): Promise<this>;
+    /** Inject a <script> tag (Puppeteer page.addScriptTag). */
+    addScriptTag(js: {
+        content?: string;
+        url?: string;
+    } | string): Promise<this>;
+    /** Set the viewport (Puppeteer page.setViewport). */
+    setViewport(viewport: SetViewportOptions): Promise<this>;
+    /** Override the user agent (Puppeteer page.setUserAgent). */
+    setUserAgent(ua: string): Promise<this>;
+    /** Emulate a locale and timezone (Puppeteer page.emulate). */
+    emulate(options: {
+        locale?: string;
+        timezoneId?: string;
+        media?: 'screen' | 'print';
+    }): Promise<this>;
+    /** Go offline / online (Puppeteer page.setOfflineMode). */
+    setOffline(offline: boolean): Promise<this>;
+    /** Set extra HTTP headers for every request (Puppeteer page.setExtraHTTPHeaders). */
+    setExtraHTTPHeaders(headers: Record<string, string>): Promise<this>;
+    /** Apply headers to a single navigation when the pool page is fresh. */
+    private applyHttpHeaders;
+    /** Cookies (Puppeteer page.cookies / page.setCookie). */
+    cookies(urls?: string | string[]): Promise<{
+        name: string;
+        value: string;
+        domain: string;
+        path: string;
+        expires?: number;
+        httpOnly?: boolean;
+        secure?: boolean;
+        sameSite?: string;
+    }[]>;
+    setCookies(cookies: {
+        name: string;
+        value: string;
+        url?: string;
+        domain?: string;
+        path?: string;
+    }[]): Promise<this>;
+    clearCookies(): Promise<this>;
+    /** HTTP basic authentication for the next navigation (Puppeteer page.authenticate). */
+    authenticate(credentials: {
+        username: string;
+        password: string;
+    } | null): Promise<this>;
+    /** Block URL patterns at the network layer (ad/analytics/asset filtering). */
+    blockUrls(patterns: (string | RegExp)[]): Promise<this>;
+    /** Intercept and rewrite requests matching patterns (Puppeteer page.setRequestInterception). */
+    interceptRequests(patterns: (string | RegExp)[], handler: (url: string, method: string) => {
+        body?: string;
+        contentType?: string;
+        status?: number;
+    } | null): Promise<this>;
+    /** Captured console messages since listening started. */
+    startConsoleCapture(): Promise<this>;
+    /** Snapshot of captured console messages and network requests. */
+    getConsoleCapture(): {
+        messages: ConsoleMessage[];
+        requests: NetworkRequest[];
+    };
+    /** Expose a Node callback to the page as window[name] (Puppeteer page.exposeFunction). */
+    exposeFunction(name: string, callback: (...args: unknown[]) => unknown): Promise<this>;
+    /** Open a file chooser on the live page (Puppeteer page.waitForFileChooser). */
+    setInputFiles(selector: string, files: {
+        name: string;
+        mimeType: string;
+        buffer: Buffer;
+    }[]): Promise<this>;
+    /** Emulate print media before the next toBuffer() ( Puppeteer page.emulateMediaType('print')). */
+    emulateMediaType(media: 'screen' | 'print' | null): Promise<this>;
+    /** Current page URL after live navigation. */
+    currentUrl(): Promise<string>;
+    /** Reload the live page (Puppeteer page.reload). */
+    reload(opts?: {
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
+    }): Promise<this>;
+    /** Go back in history (Puppeteer page.goBack). */
+    goBack(opts?: {
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
+    }): Promise<this>;
+    /** Go forward in history (Puppeteer page.goForward). */
+    goForward(opts?: {
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
+    }): Promise<this>;
+    /** Bring the page to front (multi-document setups). */
+    bringToFront(): Promise<this>;
+    /** Puppeteer-style alias of toBuffer(). */
+    pdf(opts?: RenderOptions): Promise<Buffer>;
+    private consoleCapture;
 }
 export declare class ONEXEngine {
     private browser;
@@ -178,12 +353,20 @@ export declare class ONEXEngine {
     headless: boolean;
     /** Count of crash-triggered relaunches (diagnostics). */
     relaunchCount: number;
+    /** Monotonic browser generation; bumped on every (re)launch. */
+    private epochValue;
+    /** Live pages for documents using the interactive API. */
+    readonly pagePool: PagePool;
     /**
      * Kill the browser process (test/diagnostic hook). The next render
      * relaunches it transparently via ensureBrowser().
      */
     killBrowserForTest(): Promise<void>;
     private constructor();
+    /** Current browser generation (bumped on every relaunch). */
+    get epoch(): number;
+    /** Fresh, isolated context for a document (resource policy installed). */
+    newDocumentContext(): Promise<BrowserContext>;
     /**
      * Start the browser if it is not running. Called at launch and again after
      * a crash: Chromium processes die in long-lived servers, and a render

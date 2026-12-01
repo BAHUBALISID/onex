@@ -83,8 +83,41 @@ as unicode-range fallbacks appended to every computed font stack.
 ## API surface
 
 **Engine** — `launch() close() createDocument() getVersion() getCapabilities() fonts.inspectFontFile()`
-**Document** — `setContent() setHTML() setURL() setLanguage() setMetadata() setMargins() setPageSize() toBuffer() save() inspect() validate() extractText() close()`
+**Document** — `setContent() setURL() setLanguage() setMetadata() toBuffer() save() inspect() validate() extractText() close()` + the full live-page API below (goto/click/type/wait/screenshot/…)
 **FontManager** — `register() unregister() list() coverage() report() setFallback() resolveFallback()`
+
+### Live-page API (Puppeteer parity)
+
+Documents are interactive pages. Everything Puppeteer's `page` could do
+before `page.pdf()` works here, and `toBuffer()` prints that exact state:
+
+```ts
+const doc = await engine.createDocument();
+
+await doc.setContentLive(invoiceHtml);        // or goto(url)
+await doc.waitForSelector("#invoice");        // async data fetched
+await doc.fill("#customer-note", "धन्यवाद!");
+await doc.click("#apply-discount");
+await doc.waitForFunction(() => window.invoiceReady === true);
+
+const buffer = await doc.toBuffer({ optimize: "balanced" });
+const shot   = await doc.screenshot({ type: "png", fullPage: true });
+```
+
+| Group | Methods |
+| --- | --- |
+| Navigation | `goto` `setContentLive` `reload` `goBack` `goForward` `currentUrl` `bringToFront` |
+| Input | `click` `type` `fill` `focus` `hover` `select` `check` `press` `setInputFiles` `mouseMove/Down/Up/Wheel` `scrollBy` |
+| Query | `evaluate` `evalOnSelector` `content` `title` `textContent` |
+| Wait | `waitForSelector` `waitForFunction` `waitForNavigation` `waitForRequest` `waitForResponse` |
+| Capture | `screenshot` `addStyleTag` `addScriptTag` `startConsoleCapture` `getConsoleCapture` |
+| Emulation | `setViewport` `setUserAgent` `emulate` `emulateMediaType` `setOffline` |
+| Network | `setExtraHTTPHeaders` `setCookies` `cookies` `clearCookies` `authenticate` `blockUrls` `interceptRequests` |
+| Bridge | `exposeFunction` (Node callbacks in the page) `pdf` (alias of toBuffer) |
+
+Crash-resilient sessions: if the browser dies mid-session, the next
+operation relaunches it and replays the document's last URL/HTML
+transparently (`doc.wasRecovered` tells you it happened).
 
 ### Optimization levels
 
