@@ -1,10 +1,19 @@
-import { readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 
 const EXIT_OK = 0;
 const EXIT_ERROR = 1;
 const EXIT_USAGE = 2;
 const EXIT_SECURITY = 3;
+
+const BOOLEAN_FLAGS = new Set([
+  'help',
+  'landscape',
+  'no-background',
+  'single-page',
+  'json',
+  'allow-file-access',
+]);
 
 interface ParsedArgs {
   command: string;
@@ -21,12 +30,23 @@ function parseArgs(argv: string[]): ParsedArgs {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq >= 0) {
-        flags.set(a.slice(2, eq), a.slice(eq + 1));
-      } else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
-        flags.set(a.slice(2), argv[i + 1]);
-        i++;
+        const key = a.slice(2, eq);
+        const val = a.slice(eq + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags.set(key, val !== 'false' && val !== '0');
+        } else {
+          flags.set(key, val);
+        }
       } else {
-        flags.set(a.slice(2), true);
+        const key = a.slice(2);
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags.set(key, true);
+        } else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+          flags.set(key, argv[i + 1]);
+          i++;
+        } else {
+          flags.set(key, true);
+        }
       }
     } else {
       positional.push(a);
@@ -48,7 +68,7 @@ Usage:
   onex optimize <in.pdf> <out.pdf> [--level none|fast|balanced|maximum]
   onex validate <file.pdf>
   onex merge <out.pdf> <in1.pdf> <in2.pdf> [...] [--title "..."]
-  onex split <in.pdf> <out.pdf> --pages <1-3,5>
+  onex split <in.pdf> <out.pdf|out-dir> [--pages <1-3,5> | --chunk-size <n>]
   onex watermark <in.pdf> <out.pdf> --text "PAID" [--opacity 0.18] [--angle 45]
                                     [--font-size 48] [--position diagonal|center|top|bottom]
   onex fonts [<font-file>]
@@ -217,12 +237,30 @@ async function main(): Promise<number> {
 
     case 'split': {
       if (positional.length < 2) {
-        process.stderr.write('split requires <in.pdf> <out.pdf> --pages <1-3,5>\n');
+        process.stderr.write('split requires <in.pdf> <out.pdf|out-dir> [--pages 1-3,5 | --chunk-size 1]\n');
         return EXIT_USAGE;
+      }
+      const chunkFlag = flags.get('chunk-size');
+      if (typeof chunkFlag === 'string') {
+        const chunkSize = Number(chunkFlag);
+        if (!Number.isFinite(chunkSize) || chunkSize < 1) {
+          process.stderr.write('--chunk-size must be a positive integer\n');
+          return EXIT_USAGE;
+        }
+        const { splitPdf } = await import('./merge/index.js');
+        const buf = await readFile(resolve(positional[0]));
+        const outDir = resolve(positional[1]);
+        await mkdir(outDir, { recursive: true });
+        const parts = splitPdf(buf, { chunkSize });
+        for (let idx = 0; idx < parts.length; idx++) {
+          await writeFile(join(outDir, `part-${idx + 1}.pdf`), parts[idx]);
+        }
+        process.stdout.write(`split into ${parts.length} file(s) inside ${positional[1]}\n`);
+        return EXIT_OK;
       }
       const pages = flags.get('pages');
       if (typeof pages !== 'string' || !pages.trim()) {
-        process.stderr.write('split requires --pages (e.g. --pages 1-3,5)\n');
+        process.stderr.write('split requires --pages (e.g. --pages 1-3,5) or --chunk-size <n>\n');
         return EXIT_USAGE;
       }
       const { extractPages } = await import('./merge/index.js');

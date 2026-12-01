@@ -374,11 +374,27 @@ export function splitPdf(input: Buffer, opts: SplitOptions = {}): Buffer[] {
   return out;
 }
 
-function escapePdfLiteralText(raw: string): string {
-  const clean = raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+const WIN_ANSI_EXTRAS: Record<string, number> = {
+  '\u20ac': 0x80,
+  '\u2018': 0x91,
+  '\u2019': 0x92,
+  '\u201c': 0x93,
+  '\u201d': 0x94,
+  '\u2022': 0x95,
+  '\u2013': 0x96,
+  '\u2014': 0x97,
+  '\u2122': 0x99,
+};
+
+function normalizeWatermarkDisplayText(raw: string): string {
+  const clean = raw.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\u20b9/g, 'Rs.').trim();
   if (clean.length > 500) {
     throw new Error('Watermark text exceeds maximum length of 500 characters');
   }
+  return clean;
+}
+
+function escapePdfLiteralText(clean: string): string {
   let out = '';
   for (const ch of clean) {
     const code = ch.charCodeAt(0);
@@ -386,7 +402,9 @@ function escapePdfLiteralText(raw: string): string {
       out += '\\' + ch;
     } else if (code >= 0x20 && code <= 0x7e) {
       out += ch;
-    } else if (code <= 0xff) {
+    } else if (WIN_ANSI_EXTRAS[ch] !== undefined) {
+      out += '\\' + WIN_ANSI_EXTRAS[ch].toString(8).padStart(3, '0');
+    } else if (code >= 0xa0 && code <= 0xff) {
       out += '\\' + code.toString(8).padStart(3, '0');
     } else {
       out += '?';
@@ -406,11 +424,19 @@ function resolveMediaBoxRect(parsed: ParsedPdf, leaf: LeafPageEntry): [number, n
   return [0, 0, 595, 842];
 }
 
+function resolveLeafRotation(parsed: ParsedPdf, leaf: LeafPageEntry): number {
+  const raw = deref(parsed, leaf.dict.map.get('Rotate') ?? leaf.inheritedRotate);
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  const norm = ((Math.round(raw) % 360) + 360) % 360;
+  return norm === 90 || norm === 180 || norm === 270 ? norm : 0;
+}
+
 export function watermarkPdf(input: Buffer, opts: WatermarkOptions): Buffer {
   if (!opts || typeof opts.text !== 'string' || !opts.text.trim()) {
     throw new Error('watermarkPdf requires non-empty text');
   }
-  const safeText = escapePdfLiteralText(opts.text);
+  const displayText = normalizeWatermarkDisplayText(opts.text);
+  const safeText = escapePdfLiteralText(displayText);
   const opacity = Math.min(1, Math.max(0.02, opts.opacity ?? 0.18));
   const fontSize = Math.min(300, Math.max(6, opts.fontSize ?? 48));
   const position = opts.position ?? 'diagonal';
@@ -474,15 +500,27 @@ export function watermarkPdf(input: Buffer, opts: WatermarkOptions): Buffer {
     const [x0, y0, x1, y1] = resolveMediaBoxRect(parsed, leaf);
     const pw = x1 - x0;
     const ph = y1 - y0;
+    const rot = resolveLeafRotation(parsed, leaf);
     let cx = x0 + pw / 2;
     let cy = y0 + ph / 2;
-    if (position === 'top') cy = y1 - Math.max(24, fontSize * 1.4);
-    else if (position === 'bottom') cy = y0 + Math.max(20, fontSize * 0.9);
+    const topOff = Math.max(24, fontSize * 1.4);
+    const botOff = Math.max(20, fontSize * 0.9);
+    if (position === 'top') {
+      if (rot === 90) cx = x0 + topOff;
+      else if (rot === 180) cy = y0 + topOff;
+      else if (rot === 270) cx = x1 - topOff;
+      else cy = y1 - topOff;
+    } else if (position === 'bottom') {
+      if (rot === 90) cx = x1 - botOff;
+      else if (rot === 180) cy = y1 - botOff;
+      else if (rot === 270) cx = x0 + botOff;
+      else cy = y0 + botOff;
+    }
 
-    const rad = (angleDeg * Math.PI) / 180;
+    const rad = ((angleDeg + rot) * Math.PI) / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
-    const approxWidth = opts.text.trim().length * fontSize * 0.52;
+    const approxWidth = displayText.length * fontSize * 0.52;
     const dx = -approxWidth / 2;
     const dy = -fontSize * 0.35;
     const tx = cx + dx * cos - dy * sin;

@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import type { ElementHandle as PlaywrightElementHandle, Request as PlaywrightRequest } from 'playwright-core';
 import {
   ONEX,
   ONEXEngine,
@@ -9,15 +10,17 @@ import {
   type LaunchOptions,
   type RenderOptions,
 } from '../index.js';
-import type {
-  GotoOptions,
-  ClickOptions,
-  TypeOptions,
-  PressOptions,
-  ScreenshotOptions,
-  SetViewportOptions,
-  WaitSelectorOptions,
-  WaitForFunctionOptions,
+import {
+  normalizeWaitUntil,
+  type ClickOptions,
+  type GotoOptions,
+  type OnexWaitUntil,
+  type PressOptions,
+  type ScreenshotOptions,
+  type SetViewportOptions,
+  type TypeOptions,
+  type WaitForFunctionOptions,
+  type WaitSelectorOptions,
 } from '../engine/document-options.js';
 
 export interface PuppeteerLaunchOptions extends LaunchOptions {
@@ -51,6 +54,16 @@ export interface PuppeteerPDFOptions {
   fallbackFonts?: boolean;
 }
 
+export interface PuppeteerInterceptedRequest {
+  url: () => string;
+  method: () => string;
+  headers: () => Record<string, string>;
+  resourceType: () => string;
+  continue: (overrides?: { url?: string; method?: string; headers?: Record<string, string>; postData?: string }) => Promise<void>;
+  abort: (errorCode?: string) => Promise<void>;
+  respond: (res: { status?: number; contentType?: string; headers?: Record<string, string>; body?: string | Buffer }) => Promise<void>;
+}
+
 const FORMAT_ALIASES: Record<string, FormatName> = {
   a3: 'A3',
   a4: 'A4',
@@ -79,14 +92,158 @@ function parseLengthToPt(val: string | number | undefined, fallbackPt: number): 
   return parseFloat(m[1]) * UNIT_TO_PT[m[2] ?? 'px'];
 }
 
+export class PuppeteerElementHandle {
+  constructor(private readonly handle: PlaywrightElementHandle<Element>) {}
+
+  async click(opts: ClickOptions = {}): Promise<void> {
+    await this.handle.click({ button: opts.button, clickCount: opts.clickCount, delay: opts.delay, timeout: opts.timeout });
+  }
+
+  async type(text: string, opts: TypeOptions = {}): Promise<void> {
+    await this.handle.type(text, { delay: opts.delay, timeout: opts.timeout });
+  }
+
+  async focus(): Promise<void> {
+    await this.handle.focus();
+  }
+
+  async hover(): Promise<void> {
+    await this.handle.hover();
+  }
+
+  async boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    return this.handle.boundingBox();
+  }
+
+  async screenshot(opts: ScreenshotOptions = {}): Promise<Buffer> {
+    const buf = await this.handle.screenshot({ type: opts.type, quality: opts.quality, omitBackground: opts.omitBackground });
+    return Buffer.from(buf);
+  }
+
+  async evaluate<T = unknown>(fn: (el: Element, ...args: unknown[]) => T | Promise<T>, ...args: unknown[]): Promise<T> {
+    if (args.length <= 1) {
+      return this.handle.evaluate<T, unknown>(fn as (el: Element, arg: unknown) => T | Promise<T>, args[0]);
+    }
+    return this.handle.evaluate<T, { code: string; args: unknown[] }>(
+      (el, payload) => {
+        const compiled = new Function('el', '...args', `return (${payload.code})(el, ...args);`);
+        return compiled(el, ...payload.args);
+      },
+      { code: fn.toString(), args },
+    );
+  }
+
+  async dispose(): Promise<void> {
+    await this.handle.dispose();
+  }
+}
+
 export class PuppeteerPage {
   private closed = false;
   private defaultTimeoutMs?: number;
+  private interceptionEnabled = false;
+  private listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  private attachedEvents = false;
 
   constructor(
     readonly doc: ONEXDocument,
     private readonly onClose: () => void,
   ) {}
+
+  private async ensurePageEvents(): Promise<void> {
+    if (this.attachedEvents) return;
+    this.attachedEvents = true;
+    const rawPage = await this.doc.getRawPage();
+    rawPage.on('console', (msg) => this.emit('console', msg));
+    rawPage.on('pageerror', (err) => this.emit('pageerror', err));
+    rawPage.on('response', (res) => this.emit('response', res));
+    rawPage.on('close', () => this.emit('close'));
+  }
+
+  private emit(event: string, ...args: unknown[]): void {
+    const set = this.listeners.get(event);
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        fn(...args);
+      } catch {
+      }
+    }
+  }
+
+  on(event: string, listener: (...args: unknown[]) => void): this {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(listener);
+    void this.ensurePageEvents().catch(() => undefined);
+    return this;
+  }
+
+  off(event: string, listener: (...args: unknown[]) => void): this {
+    this.listeners.get(event)?.delete(listener);
+    return this;
+  }
+
+  removeAllListeners(event?: string): this {
+    if (event) this.listeners.delete(event);
+    else this.listeners.clear();
+    return this;
+  }
+
+  async setRequestInterception(enabled: boolean): Promise<void> {
+    this.interceptionEnabled = enabled;
+    const rawPage = await this.doc.getRawPage();
+    await rawPage.unroute('**/*').catch(() => undefined);
+    if (!enabled) return;
+
+    await rawPage.route('**/*', async (route) => {
+      const req: PlaywrightRequest = route.request();
+      const reqListeners = this.listeners.get('request');
+      if (!reqListeners || reqListeners.size === 0 || !this.interceptionEnabled) {
+        await route.continue();
+        return;
+      }
+
+      let handled = false;
+      const wrapped: PuppeteerInterceptedRequest = {
+        url: () => req.url(),
+        method: () => req.method(),
+        headers: () => req.headers(),
+        resourceType: () => req.resourceType(),
+        continue: async (overrides) => {
+          if (handled) return;
+          handled = true;
+          await route.continue(overrides);
+        },
+        abort: async (errorCode) => {
+          if (handled) return;
+          handled = true;
+          await route.abort(errorCode);
+        },
+        respond: async (res) => {
+          if (handled) return;
+          handled = true;
+          await route.fulfill({
+            status: res.status ?? 200,
+            contentType: res.contentType,
+            headers: res.headers,
+            body: res.body,
+          });
+        },
+      };
+
+      for (const fn of [...reqListeners]) {
+        await Promise.resolve(fn(wrapped));
+        if (handled) break;
+      }
+      if (!handled) {
+        await route.continue();
+      }
+    });
+  }
 
   setDefaultTimeout(ms: number): void {
     this.defaultTimeoutMs = ms;
@@ -109,28 +266,43 @@ export class PuppeteerPage {
     return this;
   }
 
-  async setContent(html: string, opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
-    await this.doc.setContentLive(html, opts);
+  async setContent(
+    html: string,
+    opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {},
+  ): Promise<this> {
+    await this.doc.setContentLive(html, { waitUntil: normalizeWaitUntil(opts.waitUntil) });
     return this;
   }
 
-  async reload(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
-    await this.doc.reload(opts);
+  async reload(opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
+    await this.doc.reload({ waitUntil: normalizeWaitUntil(opts.waitUntil) });
     return this;
   }
 
-  async goBack(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
-    await this.doc.goBack(opts);
+  async goBack(opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
+    await this.doc.goBack({ waitUntil: normalizeWaitUntil(opts.waitUntil) });
     return this;
   }
 
-  async goForward(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
-    await this.doc.goForward(opts);
+  async goForward(opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
+    await this.doc.goForward({ waitUntil: normalizeWaitUntil(opts.waitUntil) });
     return this;
   }
 
   async bringToFront(): Promise<void> {
     await this.doc.bringToFront();
+  }
+
+  async $(selector: string): Promise<PuppeteerElementHandle | null> {
+    const rawPage = await this.doc.getRawPage();
+    const h = await rawPage.$(selector);
+    return h ? new PuppeteerElementHandle(h as PlaywrightElementHandle<Element>) : null;
+  }
+
+  async $$(selector: string): Promise<PuppeteerElementHandle[]> {
+    const rawPage = await this.doc.getRawPage();
+    const hs = await rawPage.$$(selector);
+    return hs.map((h) => new PuppeteerElementHandle(h as PlaywrightElementHandle<Element>));
   }
 
   async click(selector: string, opts: ClickOptions = {}): Promise<void> {
@@ -157,16 +329,59 @@ export class PuppeteerPage {
     return this.doc.select(selector, ...values);
   }
 
-  async evaluate<T = unknown>(fn: string | ((arg: unknown) => unknown | Promise<unknown>), arg?: unknown): Promise<T> {
-    return this.doc.evaluate<T>(fn, arg);
+  async evaluate<T = unknown>(
+    fn: string | ((...args: unknown[]) => T | Promise<T>),
+    ...args: unknown[]
+  ): Promise<T> {
+    if (typeof fn === 'string' || args.length <= 1) {
+      return this.doc.evaluate<T>(fn as string | ((arg: unknown) => T | Promise<T>), args[0]);
+    }
+    return this.doc.evaluate<T>(
+      (payload) => {
+        const p = payload as { code: string; args: unknown[] };
+        const compiled = new Function('...args', `return (${p.code})(...args);`);
+        return compiled(...p.args);
+      },
+      { code: fn.toString(), args },
+    );
   }
 
-  async $eval<T = unknown>(selector: string, fn: string | ((el: Element, arg: unknown) => unknown), arg?: unknown): Promise<T> {
-    return this.doc.evalOnSelector<T>(selector, fn, arg);
+  async $eval<T = unknown>(
+    selector: string,
+    fn: string | ((el: Element, ...args: unknown[]) => T),
+    ...args: unknown[]
+  ): Promise<T> {
+    if (typeof fn === 'string' || args.length <= 1) {
+      return this.doc.evalOnSelector<T>(selector, fn as string | ((el: Element, arg: unknown) => T), args[0]);
+    }
+    return this.doc.evalOnSelector<T>(
+      selector,
+      (el, payload) => {
+        const p = payload as { code: string; args: unknown[] };
+        const compiled = new Function('el', '...args', `return (${p.code})(el, ...args);`);
+        return compiled(el, ...p.args);
+      },
+      { code: fn.toString(), args },
+    );
   }
 
-  async $$eval<T = unknown>(selector: string, fn: string | ((els: Element[], arg: unknown) => T), arg?: unknown): Promise<T> {
-    return this.doc.evalOnSelectorAll<T>(selector, fn, arg);
+  async $$eval<T = unknown>(
+    selector: string,
+    fn: string | ((els: Element[], ...args: unknown[]) => T),
+    ...args: unknown[]
+  ): Promise<T> {
+    if (typeof fn === 'string' || args.length <= 1) {
+      return this.doc.evalOnSelectorAll<T>(selector, fn as string | ((els: Element[], arg: unknown) => T), args[0]);
+    }
+    return this.doc.evalOnSelectorAll<T>(
+      selector,
+      (els, payload) => {
+        const p = payload as { code: string; args: unknown[] };
+        const compiled = new Function('els', '...args', `return (${p.code})(els, ...args);`);
+        return compiled(els, ...p.args);
+      },
+      { code: fn.toString(), args },
+    );
   }
 
   async waitForSelector(selector: string, opts: { visible?: boolean; hidden?: boolean; timeout?: number } = {}): Promise<void> {
@@ -175,15 +390,31 @@ export class PuppeteerPage {
   }
 
   async waitForFunction(
-    fn: string | ((arg: unknown) => boolean | Promise<boolean>),
+    fn: string | ((...args: unknown[]) => boolean | Promise<boolean>),
     opts: WaitForFunctionOptions = {},
-    arg?: unknown,
+    ...args: unknown[]
   ): Promise<void> {
-    await this.doc.waitForFunction(fn, { timeout: this.defaultTimeoutMs, ...opts }, arg);
+    await this.doc.waitForFunction(
+      fn as string | ((arg: unknown) => boolean | Promise<boolean>),
+      { timeout: this.defaultTimeoutMs, ...opts },
+      args[0],
+    );
   }
 
-  async waitForNavigation(opts: { timeout?: number; waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<void> {
-    await this.doc.waitForNavigation({ timeout: this.defaultTimeoutMs, ...opts });
+  async waitForTimeout(ms: number): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, ms)));
+  }
+
+  async waitForNetworkIdle(opts: { timeout?: number } = {}): Promise<void> {
+    const rawPage = await this.doc.getRawPage();
+    await rawPage.waitForLoadState('networkidle', { timeout: opts.timeout ?? this.defaultTimeoutMs });
+  }
+
+  async waitForNavigation(opts: { timeout?: number; waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<void> {
+    await this.doc.waitForNavigation({
+      timeout: opts.timeout ?? this.defaultTimeoutMs,
+      waitUntil: normalizeWaitUntil(opts.waitUntil),
+    });
   }
 
   async waitForRequest(pattern: string | RegExp, opts: { timeout?: number } = {}): Promise<{ url: string; method: string }> {
@@ -245,6 +476,18 @@ export class PuppeteerPage {
 
   async setCookie(...cookies: { name: string; value: string; url?: string; domain?: string; path?: string }[]): Promise<void> {
     await this.doc.setCookies(cookies);
+  }
+
+  async deleteCookie(...cookies: { name: string; url?: string; domain?: string; path?: string }[]): Promise<void> {
+    const existing = await this.doc.cookies();
+    const removeNames = new Set(cookies.map((c) => c.name));
+    await this.doc.clearCookies();
+    const keep = existing.filter((c) => !removeNames.has(c.name));
+    if (keep.length > 0) {
+      await this.doc.setCookies(
+        keep.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path })),
+      );
+    }
   }
 
   async authenticate(credentials: { username: string; password: string } | null): Promise<void> {
@@ -324,6 +567,7 @@ export class PuppeteerPage {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.listeners.clear();
     await this.doc.close();
     this.onClose();
   }

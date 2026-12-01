@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
 export interface BundledFont {
   file: string;
   family: string;
@@ -15,32 +16,32 @@ export const BUNDLED_FONTS: BundledFont[] = [
     family: 'Noto Sans Devanagari',
     weight: 400,
     style: 'normal',
-    unicodeRange: 'U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+20B9, U+A830-A839',
+    unicodeRange: 'U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+A830-A839',
   },
   {
     file: 'NotoSansDevanagari-Bold.ttf',
     family: 'Noto Sans Devanagari',
     weight: 700,
     style: 'normal',
-    unicodeRange: 'U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+20B9, U+A830-A839',
+    unicodeRange: 'U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+A830-A839',
   },
   {
     file: 'NotoSans-Regular.ttf',
     family: 'Noto Sans',
     weight: 400,
     style: 'normal',
-    unicodeRange: 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2190-21BB',
+    unicodeRange: 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+20B9, U+2122, U+2190-21BB',
   },
   {
     file: 'NotoSans-Bold.ttf',
     family: 'Noto Sans',
     weight: 700,
     style: 'normal',
-    unicodeRange: 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2190-21BB',
+    unicodeRange: 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+20B9, U+2122, U+2190-21BB',
   },
 ];
 
-const DEVANAGARI_RE = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF]/;
+const DEVANAGARI_OR_RUPEE_RE = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF\u20B9]/;
 
 function fontsDir(): string {
   const here =
@@ -112,18 +113,39 @@ export function buildFontInjectionCss(
 
 export function buildFallbackStackScript(): string {
   return `(function () {
-  var FALLBACKS = 'Noto Sans Devanagari', LATIN = 'Noto Sans';
+  var DEVA = "'Noto Sans Devanagari'", LATIN = "'Noto Sans'";
+  var GENERIC = {
+    'sans-serif': true, 'serif': true, 'monospace': true, 'system-ui': true,
+    '-apple-system': true, 'blinkmacsystemfont': true, 'segoe ui': true,
+    'roboto': true, 'arial': true, 'helvetica': true, 'helvetica neue': true,
+    'liberation sans': true, 'dejavu sans': true, 'freesans': true
+  };
+  function insertFallbacks(stack) {
+    var parts = stack ? stack.split(',') : [];
+    var out = [];
+    var inserted = false;
+    for (var i = 0; i < parts.length; i++) {
+      var raw = parts[i].trim();
+      if (!raw) continue;
+      var unquoted = raw.replace(/^['"]|['"]$/g, '').toLowerCase();
+      if (!inserted && GENERIC[unquoted]) {
+        out.push(DEVA, LATIN);
+        inserted = true;
+      }
+      out.push(raw);
+    }
+    if (!inserted) out.push(DEVA, LATIN);
+    return out.join(', ');
+  }
   function apply(node) {
     var cs = getComputedStyle(node);
     var stack = cs.fontFamily || '';
-    if (stack.indexOf(FALLBACKS) !== -1) return;
-    node.style.fontFamily = stack + ', ' + FALLBACKS + ', ' + LATIN;
+    if (stack.indexOf('Noto Sans Devanagari') !== -1) return;
+    node.style.fontFamily = insertFallbacks(stack);
   }
   function applyTree(root) {
     if (root.tagName === 'SCRIPT' || root.tagName === 'STYLE') return;
     apply(root);
-    // Inserted subtrees (innerHTML of a fetched invoice) carry their own
-    // descendants; alias those too, not just the root element.
     var els = root.querySelectorAll ? root.querySelectorAll('*') : [];
     for (var i = 0; i < els.length; i++) {
       if (els[i].tagName !== 'SCRIPT' && els[i].tagName !== 'STYLE') apply(els[i]);
@@ -141,8 +163,8 @@ export function buildFallbackStackScript(): string {
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
 })();`;
-};
+}
 
 export function needsDevanagariFallback(html: string): boolean {
-  return DEVANAGARI_RE.test(html);
+  return DEVANAGARI_OR_RUPEE_RE.test(html);
 }

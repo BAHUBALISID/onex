@@ -377,6 +377,7 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
   let i = 0;
   const n = text.length;
   let currentMap: Map<number, string> | null = null;
+  let currentFontSize = 12;
 
   const readString = (start: number): { raw: Buffer; next: number } => {
     let depth = 1;
@@ -550,18 +551,34 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
     }
     if (c === 'T' && text[i + 1] === 'f') {
       const before = text.slice(Math.max(0, i - 128), i);
-      const nm = before.match(/\/([^\s\/<>\[\]()]+)\s+[\d.]+\s*$/);
-      if (nm) currentMap = fonts.get('/' + nm[1]) ?? fonts.get(nm[1]) ?? null;
+      const nm = before.match(/\/([^\s\/<>\[\]()]+)\s+([\d.]+)\s*$/);
+      if (nm) {
+        currentMap = fonts.get('/' + nm[1]) ?? fonts.get(nm[1]) ?? null;
+        const sz = parseFloat(nm[2]);
+        if (Number.isFinite(sz) && sz > 0) currentFontSize = sz;
+      }
       i += 2;
       continue;
     }
-    if (c === 'T' && (text[i + 1] === 'd' || text[i + 1] === 'D' || text[i + 1] === '*')) {
+    if (c === 'T' && text[i + 1] === '*') {
       out += '\n';
       i += 2;
       continue;
     }
-    if (c === 'E' && text.startsWith('TD', i)) {
-      out += '\n';
+    if (c === 'T' && (text[i + 1] === 'd' || text[i + 1] === 'D')) {
+      const before = text.slice(Math.max(0, i - 64), i);
+      const coords = before.match(/([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s*$/);
+      if (coords) {
+        const dx = parseFloat(coords[1]);
+        const dy = parseFloat(coords[2]);
+        if (Math.abs(dy) > 0.5) {
+          out += '\n';
+        } else if (dx < -currentFontSize * 0.5 || dx > currentFontSize * 4) {
+          if (out.length > 0 && !/\s$/.test(out)) out += ' ';
+        }
+      } else {
+        out += '\n';
+      }
       i += 2;
       continue;
     }

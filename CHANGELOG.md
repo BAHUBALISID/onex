@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.1
+Reliability, security, Puppeteer parity, CLI, typography, and PDF post-processing release.
+
+- **DNS-resolution & redirect SSRF defense:** Added `checkUrlAsync()` and `isSubresourceUrlPermittedAsync()` to resolve host DNS records against private, loopback, link-local, CGNAT, and IPv4-mapped IPv6 ranges (closing DNS-rebinding and HTTP redirect-to-loopback bypasses).
+- **Server & MCP crash-latch fix:** Introduced shared `createLazyEngine()` controller in `startServer()` and `startMcpServer()` to reset failed browser launches on retry and clean up mid-flight launches if `close()` runs concurrently.
+- **Nested Puppeteer cache discovery:** Updated `findChromium()` to scan nested Puppeteer cache trees (`chrome/<ver>/chrome-linux64/chrome`, `chrome-headless-shell/<ver>/...`, `PUPPETEER_CACHE_DIR`, `PUPPETEER_EXECUTABLE_PATH`, `PLAYWRIGHT_BROWSERS_PATH`).
+- **Puppeteer drop-in parity:** Added `networkidle0` / `networkidle2` (and array) `waitUntil` mapping via `normalizeWaitUntil()`, `waitForTimeout()`, `waitForNetworkIdle()`, `$()`, `$$()`, `PuppeteerElementHandle`, multi-arg `evaluate()` / `$eval()` / `$$eval()`, `deleteCookie()`, and `setRequestInterception()` + event listener methods.
+- **CLI flag parsing & multi-chunk splitting:** Fixed `parseArgs()` boolean flags (`--landscape`, `--single-page`, `--json`, `--no-background`, `--allow-file-access`) swallowing positional paths; added `--chunk-size <n>` in `onex split` and `chunkSize` multi-chunk output in `POST /split` (`{ count, chunksBase64 }`) and `onex_split_pdf`.
+- **Rupee (`₹`) & bold Noto font loading:** Added `U+20B9` (`₹`) fallback detection and `unicodeRange` coverage on `NotoSans`, placed bundled Noto fallbacks ahead of OS system fallbacks, and forced explicit `face.load()` across all font faces before printing.
+- **Watermark `/Rotate` & WinAnsi handling:** Updated `watermarkPdf()` to honor page `/Rotate` (`0 | 90 | 180 | 270`), map `₹` to `Rs.`, and encode common WinAnsi symbols (`€`, `•`, `–`, `—`, smart quotes, `™`).
+- **Devanagari text extraction & build compatibility:** Normalized extracted PDF control characters in `src/inspect/index.ts`, removed Node 20.11+ APIs from `scripts/build.mjs` (Node 18+ build support), and upgraded `vitest` to `^4.1.12` (0 npm audit vulnerabilities).
+
 ## 1.3.0
 Major feature, tooling, security, and cross-platform release.
 

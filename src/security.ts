@@ -1,4 +1,6 @@
+import { lookup } from 'node:dns/promises';
 import { statSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { isAbsolute, resolve, relative, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
@@ -111,6 +113,38 @@ export function isPrivateHost(hostname: string): boolean {
   return false;
 }
 
+const dnsCache = new Map<string, { resolvedToPrivate: boolean; expiresAt: number }>();
+
+export async function resolvesToPrivateIp(hostname: string): Promise<boolean> {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (isPrivateHost(h)) return true;
+  if (isIP(h) !== 0) return false;
+
+  const now = Date.now();
+  const cached = dnsCache.get(h);
+  if (cached && cached.expiresAt > now) {
+    return cached.resolvedToPrivate;
+  }
+
+  let resolvedToPrivate = false;
+  try {
+    const records = await lookup(h, { all: true, verbatim: true });
+    for (const rec of records) {
+      if (isPrivateHost(rec.address)) {
+        resolvedToPrivate = true;
+        break;
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  if (dnsCache.size >= 500) dnsCache.clear();
+  dnsCache.set(h, { resolvedToPrivate, expiresAt: now + 30_000 });
+  return resolvedToPrivate;
+}
+
 export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): URL {
   let parsed: URL;
   try {
@@ -164,10 +198,34 @@ export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): 
   return parsed;
 }
 
+export async function checkUrlAsync(url: string, sec: ResolvedSecurity, purpose = 'load'): Promise<URL> {
+  const parsed = checkUrl(url, sec, purpose);
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && sec.blockPrivateNetwork) {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (await resolvesToPrivateIp(host)) {
+      throw new SecurityError(
+        `Host ${host} resolves to a private network IP (SSRF protection)`,
+        'ONEX_PRIVATE_NETWORK',
+      );
+    }
+  }
+  return parsed;
+}
+
 export function isSubresourceUrlPermitted(url: string, sec: ResolvedSecurity): boolean {
   try {
     if (url.startsWith('about:') || url.startsWith('data:') || url.startsWith('blob:')) return true;
     checkUrl(url, sec, 'subresource');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function isSubresourceUrlPermittedAsync(url: string, sec: ResolvedSecurity): Promise<boolean> {
+  try {
+    if (url.startsWith('about:') || url.startsWith('data:') || url.startsWith('blob:')) return true;
+    await checkUrlAsync(url, sec, 'subresource');
     return true;
   } catch {
     return false;

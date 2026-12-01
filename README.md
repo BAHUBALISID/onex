@@ -9,7 +9,7 @@
 
   <p>
     <a href="https://www.npmjs.com/package/onex-pdf"><img src="https://img.shields.io/npm/v/onex-pdf?color=2563eb&label=npm" alt="npm version" /></a>
-    <a href="https://github.com/BAHUBALISID/onex/pkgs/npm/onex-pdf"><img src="https://img.shields.io/badge/GitHub%20Packages-1.3.0-1f6feb" alt="GitHub Packages" /></a>
+    <a href="https://github.com/BAHUBALISID/onex/pkgs/npm/onex-pdf"><img src="https://img.shields.io/badge/GitHub%20Packages-1.3.1-1f6feb" alt="GitHub Packages" /></a>
     <a href="https://github.com/BAHUBALISID/onex/actions/workflows/ci.yml"><img src="https://github.com/BAHUBALISID/onex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen" alt="Node >= 18" />
@@ -139,7 +139,7 @@ await page.pdf({
 await browser.close();
 ```
 
-Supports `newPage()`, `goto()`, `setContent()`, `pdf()`, `screenshot()`, `click()`, `type()`, `fill()`, `evaluate()`, `$eval()`, `$$eval()`, `waitForSelector()`, `waitForFunction()`, `setViewport()`, `emulateMediaType()`, `cookies()`, `setExtraHTTPHeaders()`, and `exposeFunction()` — while preserving ONEX's fail-closed security defaults.
+Supports `newPage()`, `goto()`, `setContent()`, `waitUntil: "networkidle0" | "networkidle2"`, `waitForTimeout()`, `$()`, `$$()`, `pdf()`, `screenshot()`, `click()`, `type()`, `fill()`, `evaluate()`, `$eval()`, `$$eval()`, `waitForSelector()`, `waitForFunction()`, `setRequestInterception()`, `setViewport()`, `emulateMediaType()`, `cookies()`, `setExtraHTTPHeaders()`, and `exposeFunction()` — while preserving ONEX's fail-closed security defaults.
 
 ---
 
@@ -223,7 +223,7 @@ Available endpoints:
 - `POST /optimize` (`{ pdfBase64, level? }` -> `application/pdf`)
 - `POST /inspect` (`{ pdfBase64 }` -> JSON report)
 - `POST /merge` (`{ pdfsBase64, title?, deduplicateResources? }` -> `application/pdf`)
-- `POST /split` (`{ pdfBase64, pages }` -> `application/pdf`)
+- `POST /split` (`{ pdfBase64, pages?, ranges?, chunkSize? }` -> `application/pdf` or `{ count, chunksBase64 }`)
 - `POST /watermark` (`{ pdfBase64, text, opacity?, fontSize?, angle?, position? }` -> `application/pdf`)
 
 ### Run as an MCP Server (for AI Agents)
@@ -264,6 +264,7 @@ onex render receipt.html pos.pdf --format 80mm
 onex render longbill.html one.pdf --single-page
 onex merge combined.pdf a.pdf b.pdf --title "Invoices"
 onex split combined.pdf summary.pdf --pages 1-2,4
+onex split combined.pdf parts-dir --chunk-size 2
 onex watermark invoice.pdf paid.pdf --text "PAID" --opacity 0.2 --angle 45
 onex inspect invoice.pdf
 onex optimize big.pdf small.pdf --level maximum

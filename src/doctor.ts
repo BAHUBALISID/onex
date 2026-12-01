@@ -19,57 +19,92 @@ export interface DoctorReport {
   ok: boolean;
 }
 
+const PLAYWRIGHT_SUBPATHS = [
+  'chrome-linux64/chrome',
+  'chrome-linux/chrome',
+  'chrome-headless-shell-linux64/chrome-headless-shell',
+  'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+  'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'chrome-win/chrome.exe',
+  'chrome-win64/chrome.exe',
+];
+
+const PUPPETEER_SUBPATHS = [
+  'chrome-linux64/chrome',
+  'chrome-linux/chrome',
+  'chrome-headless-shell-linux64/chrome-headless-shell',
+  'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'chrome-headless-shell-mac-arm64/chrome-headless-shell',
+  'chrome-headless-shell-mac-x64/chrome-headless-shell',
+  'chrome-win64/chrome.exe',
+  'chrome-win/chrome.exe',
+  'chrome-headless-shell-win64/chrome-headless-shell.exe',
+];
+
+function collectSubpaths(baseDir: string, subpaths: string[], candidates: string[]): void {
+  for (const sub of subpaths) {
+    const p = join(baseDir, sub);
+    if (existsSync(p)) candidates.push(p);
+  }
+}
+
+function scanPlaywrightCache(cacheDir: string, candidates: string[]): void {
+  if (!cacheDir || !existsSync(cacheDir)) return;
+  try {
+    for (const entry of readdirSync(cacheDir)) {
+      if (entry.startsWith('chromium')) {
+        collectSubpaths(join(cacheDir, entry), PLAYWRIGHT_SUBPATHS, candidates);
+      }
+    }
+  } catch {
+  }
+}
+
+function scanPuppeteerCache(cacheDir: string, candidates: string[]): void {
+  if (!cacheDir || !existsSync(cacheDir)) return;
+  try {
+    for (const entry of readdirSync(cacheDir)) {
+      const entryDir = join(cacheDir, entry);
+      if (entry === 'chrome' || entry === 'chrome-headless-shell') {
+        try {
+          for (const nested of readdirSync(entryDir)) {
+            collectSubpaths(join(entryDir, nested), PUPPETEER_SUBPATHS, candidates);
+          }
+        } catch {
+        }
+      } else {
+        collectSubpaths(entryDir, PUPPETEER_SUBPATHS, candidates);
+      }
+    }
+  } catch {
+  }
+}
+
 export async function findChromium(explicit?: string): Promise<string | null> {
   const candidates: string[] = [];
   if (explicit) candidates.push(explicit);
   if (process.env.ONEX_CHROME_PATH) candidates.push(process.env.ONEX_CHROME_PATH);
+  if (process.env.PUPPETEER_EXECUTABLE_PATH) candidates.push(process.env.PUPPETEER_EXECUTABLE_PATH);
+
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.PLAYWRIGHT_BROWSERS_PATH !== '0') {
+    scanPlaywrightCache(process.env.PLAYWRIGHT_BROWSERS_PATH, candidates);
+  }
+  if (process.env.PUPPETEER_CACHE_DIR) {
+    scanPuppeteerCache(process.env.PUPPETEER_CACHE_DIR, candidates);
+  }
 
   const homeDirs = [process.env.HOME, process.env.USERPROFILE].filter(Boolean) as string[];
   for (const home of homeDirs) {
-    try {
-      for (const cacheDir of [join(home, '.cache', 'ms-playwright'), join(home, '.cache', 'puppeteer')]) {
-        if (!existsSync(cacheDir)) continue;
-        for (const entry of readdirSync(cacheDir)) {
-          const isPw = entry.startsWith('chromium');
-          const isPp = cacheDir.endsWith('puppeteer');
-          if (isPw) {
-            for (const sub of [
-              'chrome-linux64/chrome',
-              'chrome-linux/chrome',
-              'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-              'chrome-win/chrome.exe',
-              'chrome-win64/chrome.exe',
-            ]) {
-              const p = join(cacheDir, entry, sub);
-              if (existsSync(p)) candidates.push(p);
-            }
-          } else if (isPp) {
-            for (const sub of ['chrome-linux64/chrome', 'chrome-linux/chrome', 'chrome-win64/chrome.exe']) {
-              const p = join(cacheDir, entry, sub);
-              if (existsSync(p)) candidates.push(p);
-            }
-          }
-        }
-      }
-    } catch {
-    }
+    scanPlaywrightCache(join(home, '.cache', 'ms-playwright'), candidates);
+    scanPuppeteerCache(join(home, '.cache', 'puppeteer'), candidates);
   }
 
   if (process.platform === 'win32') {
     if (process.env.LOCALAPPDATA) {
-      const pwWin = join(process.env.LOCALAPPDATA, 'ms-playwright');
-      try {
-        if (existsSync(pwWin)) {
-          for (const entry of readdirSync(pwWin)) {
-            if (!entry.startsWith('chromium')) continue;
-            for (const sub of ['chrome-win/chrome.exe', 'chrome-win64/chrome.exe']) {
-              const p = join(pwWin, entry, sub);
-              if (existsSync(p)) candidates.push(p);
-            }
-          }
-        }
-      } catch {
-      }
+      scanPlaywrightCache(join(process.env.LOCALAPPDATA, 'ms-playwright'), candidates);
     }
     candidates.push(
       'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',

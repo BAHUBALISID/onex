@@ -1,7 +1,31 @@
-export type OnexTarget = string | { x: number; y: number } ;
+export type OnexTarget = string | { x: number; y: number };
+
+export type OnexWaitUntil =
+  | 'load'
+  | 'domcontentloaded'
+  | 'networkidle'
+  | 'networkidle0'
+  | 'networkidle2'
+  | 'commit';
+
+export type PlaywrightWaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+
+export function normalizeWaitUntil(
+  waitUntil?: OnexWaitUntil | OnexWaitUntil[],
+): PlaywrightWaitUntil {
+  const list = Array.isArray(waitUntil) ? waitUntil : waitUntil ? [waitUntil] : [];
+  if (list.length === 0) return 'load';
+  if (list.includes('networkidle') || list.includes('networkidle0') || list.includes('networkidle2')) {
+    return 'networkidle';
+  }
+  if (list.includes('load')) return 'load';
+  if (list.includes('domcontentloaded')) return 'domcontentloaded';
+  if (list.includes('commit')) return 'commit';
+  return 'load';
+}
 
 export interface GotoOptions {
-  waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+  waitUntil?: OnexWaitUntil | OnexWaitUntil[];
   timeout?: number;
   headers?: Record<string, string>;
 }

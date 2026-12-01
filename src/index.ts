@@ -8,25 +8,27 @@ import { FontManager, type FontInspectionReport, type RegisteredFont } from './f
 import { buildFontInjectionCss, buildFallbackStackScript, needsDevanagariFallback } from './fonts/runtime-fonts.js';
 import { PagePool } from './engine/page-pool.js';
 import { findChromium, runDoctor, type DoctorReport } from './doctor.js';
-import type {
-  OnexTarget,
-  GotoOptions,
-  ClickOptions,
-  TypeOptions,
-  PressOptions,
-  WaitSelectorOptions,
-  WaitForFunctionOptions,
-  ScreenshotOptions,
-  SetViewportOptions,
-  ConsoleMessage,
-  NetworkRequest,
-  KeyInput,
+import {
+  normalizeWaitUntil,
+  type OnexTarget,
+  type OnexWaitUntil,
+  type GotoOptions,
+  type ClickOptions,
+  type TypeOptions,
+  type PressOptions,
+  type WaitSelectorOptions,
+  type WaitForFunctionOptions,
+  type ScreenshotOptions,
+  type SetViewportOptions,
+  type ConsoleMessage,
+  type NetworkRequest,
+  type KeyInput,
 } from './engine/document-options.js';
 import {
   checkFilePath,
   checkInputSize,
-  checkUrl,
-  isSubresourceUrlPermitted,
+  checkUrlAsync,
+  isSubresourceUrlPermittedAsync,
   resolveSecurity,
   SecurityError,
   type ResolvedSecurity,
@@ -150,7 +152,7 @@ export interface DocumentMetadata {
   producer?: string;
 }
 
-export type WaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+export type WaitUntil = OnexWaitUntil;
 
 export interface RenderOptions {
   format?: FormatName;
@@ -267,7 +269,7 @@ export class ONEXDocument {
   async setURL(url: string): Promise<this> {
     this.assertOpen();
     if (typeof url !== 'string') throw new TypeError('setURL expects a string');
-    checkUrl(url, this.security, 'document');
+    await checkUrlAsync(url, this.security, 'document');
     this.url = url;
     this.html = null;
     this.contentSet = true;
@@ -418,6 +420,10 @@ export class ONEXDocument {
     live.page.setDefaultTimeout(this.security.timeoutMs);
     return live;
   }
+  async getRawPage(): Promise<Page> {
+    const live = await this.livePage();
+    return live.page;
+  }
   private recoveredOnce = false;
   get wasRecovered(): boolean {
     return this.recoveredOnce;
@@ -426,27 +432,28 @@ export class ONEXDocument {
   async goto(url: string, opts: GotoOptions = {}): Promise<this> {
     this.assertOpen();
     if (typeof url !== 'string') throw new TypeError('goto expects a URL string');
-    checkUrl(url, this.security, 'document');
+    await checkUrlAsync(url, this.security, 'document');
     const live = await this.livePage();
     const extra = await this.applyHttpHeaders(live.page, opts.headers);
+    const waitUntil = normalizeWaitUntil(opts.waitUntil);
     await live.page.goto(url, {
-      waitUntil: (opts.waitUntil ?? 'load') as 'load',
+      waitUntil,
       timeout: opts.timeout ?? this.security.timeoutMs,
     });
-    if (extra) await this.engine.pagePool.setOrigin(this, { kind: 'url', url, waitUntil: opts.waitUntil });
+    if (extra) await this.engine.pagePool.setOrigin(this, { kind: 'url', url, waitUntil });
     this.url = url;
     this.html = null;
     this.contentSet = true;
     return this;
   }
 
-  async setContentLive(html: string, opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+  async setContentLive(html: string, opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
     this.assertOpen();
     if (typeof html !== 'string') throw new TypeError('setContentLive expects an HTML string');
     checkInputSize(Buffer.byteLength(html, 'utf8'), this.security);
     const live = await this.livePage();
     await live.page.setContent(ensureHtmlDoc(html, this.language), {
-      waitUntil: (opts.waitUntil ?? 'load') as 'load',
+      waitUntil: normalizeWaitUntil(opts.waitUntil),
       timeout: this.security.timeoutMs,
     });
     this.engine.pagePool.setOrigin(this, { kind: 'html', html });
@@ -587,11 +594,11 @@ export class ONEXDocument {
     return this;
   }
 
-  async waitForNavigation(opts: { timeout?: number; waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+  async waitForNavigation(opts: { timeout?: number; waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
     const live = await this.livePage();
     await live.page.waitForNavigation({
       timeout: opts.timeout ?? this.security.timeoutMs,
-      waitUntil: (opts.waitUntil ?? 'load') as 'load',
+      waitUntil: normalizeWaitUntil(opts.waitUntil),
     });
     return this;
   }
@@ -848,21 +855,21 @@ export class ONEXDocument {
     return live.page.url();
   }
 
-  async reload(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+  async reload(opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
     const live = await this.livePage();
-    await live.page.reload({ waitUntil: (opts.waitUntil ?? 'load') as 'load' });
+    await live.page.reload({ waitUntil: normalizeWaitUntil(opts.waitUntil) });
     return this;
   }
 
-  async goBack(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+  async goBack(opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
     const live = await this.livePage();
-    await live.page.goBack({ waitUntil: (opts.waitUntil ?? 'load') as 'load' });
+    await live.page.goBack({ waitUntil: normalizeWaitUntil(opts.waitUntil) });
     return this;
   }
 
-  async goForward(opts: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' } = {}): Promise<this> {
+  async goForward(opts: { waitUntil?: OnexWaitUntil | OnexWaitUntil[] } = {}): Promise<this> {
     const live = await this.livePage();
-    await live.page.goForward({ waitUntil: (opts.waitUntil ?? 'load') as 'load' });
+    await live.page.goForward({ waitUntil: normalizeWaitUntil(opts.waitUntil) });
     return this;
   }
 
@@ -1112,7 +1119,10 @@ export class ONEXEngine {
       renderPage = page;
 
       const url = doc.getUrl();
-      const waitUntil = (opts.waitUntil ?? 'load') as 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+      if (url) {
+        await checkUrlAsync(url, this.security, 'document');
+      }
+      const waitUntil = normalizeWaitUntil(opts.waitUntil);
       if (reusedLive) {
         if (url && page.url() === 'about:blank') {
           await page.goto(url, { waitUntil, timeout });
@@ -1249,7 +1259,16 @@ export class ONEXEngine {
         }
       }
 
-      await page.evaluate(() => (document as Document & { fonts?: { ready: Promise<unknown> } }).fonts?.ready);
+      await page.evaluate(async () => {
+        const fontSet = (document as Document & { fonts?: FontFaceSet }).fonts;
+        if (!fontSet) return;
+        const loads: Array<Promise<unknown>> = [];
+        fontSet.forEach((face) => {
+          loads.push(face.load().catch(() => undefined));
+        });
+        await Promise.all(loads);
+        await fontSet.ready;
+      });
 
       if (opts.extraWaitMs && opts.extraWaitMs > 0) {
         await page.waitForTimeout(opts.extraWaitMs);
@@ -1368,9 +1387,10 @@ export class ONEXEngine {
   }
 
   private installResourcePolicy(context: BrowserContext, security: ResolvedSecurity): void {
-    void context.route('**/*', (route) => {
+    void context.route('**/*', async (route) => {
       const url = route.request().url();
-      return isSubresourceUrlPermitted(url, security) ? route.continue() : route.abort();
+      const permitted = await isSubresourceUrlPermittedAsync(url, security);
+      return permitted ? route.continue() : route.abort();
     });
   }
 

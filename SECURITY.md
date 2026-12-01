@@ -27,8 +27,8 @@ ONEX is engineered to render **untrusted HTML, templates, and external URLs** in
 
 1. **Launch-Time Switch Denylist**
    ONEX refuses to start Chromium with flags that weaken process isolation or open remote debugging surfaces (`--no-sandbox`, `--disable-web-security`, `--allow-file-access-from-files`, `--remote-debugging-port`, `--remote-allow-origins`, `--disable-site-isolation-trials`, `--no-zygote`).
-2. **Unified Sub-Resource & Navigation URL Validation**
-   Every navigation and browser sub-resource request (`<img>`, `<script>`, CSS, XHR/fetch) passes through the unified `checkUrl` / `isSubresourceUrlPermitted` policy — blocking private networks, IPv4-mapped IPv6 bypasses, and `file://` access outside `fileAccessRoot`.
+2. **Unified Sub-Resource, DNS-Resolution & Navigation URL Validation**
+   Every navigation and browser sub-resource request (`<img>`, `<script>`, CSS, XHR/fetch) passes through the unified `checkUrl` / `checkUrlAsync` and `isSubresourceUrlPermitted` / `isSubresourceUrlPermittedAsync` policies — verifying both literal hosts/IPs and DNS resolution results against private networks, CGNAT, IPv4-mapped IPv6 bypasses, HTTP redirects to internal addresses, and `file://` access outside `fileAccessRoot`.
 3. **Strict Path Containment (`path.relative`)**
    `checkFilePath()` and `file://` URL validation resolve canonical paths and check containment via `path.relative`, preventing sibling-prefix bypasses (e.g. `/srv/docs-secret` when `fileAccessRoot` is `/srv/docs`) and enforcing cross-platform path boundaries.
 4. **PDF Content-Stream Sanitization**

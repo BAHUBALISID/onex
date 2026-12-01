@@ -2,21 +2,23 @@ import { build } from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(import.meta.dirname, '..');
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(scriptDir, '..');
 const dist = path.join(root, 'dist');
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const versionDefine = JSON.stringify(pkg.version);
 
 fs.rmSync(dist, { recursive: true, force: true });
 
-function collectTsFiles(dir) {
+function collectFiles(dir, ext) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...collectTsFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      out.push(...collectFiles(full, ext));
+    } else if (entry.isFile() && entry.name.endsWith(ext)) {
       out.push(full);
     }
   }
@@ -35,7 +37,7 @@ const entries = {
   mcp: 'src/mcp/index.ts',
 };
 
-const allTs = collectTsFiles(path.join(root, 'src'));
+const allTs = collectFiles(path.join(root, 'src'), '.ts');
 await build({
   bundle: false,
   format: 'esm',
@@ -96,6 +98,6 @@ for (const f of fs.readdirSync(fontsSrc)) {
 }
 
 console.log('\nbuild complete');
-const esmFiles = fs.readdirSync(path.join(dist, 'esm'), { recursive: true }).filter((f) => String(f).endsWith('.js')).length;
+const esmFiles = collectFiles(path.join(dist, 'esm'), '.js').length;
 const cjsFiles = fs.readdirSync(path.join(dist, 'cjs')).length;
 console.log(`esm modules: ${esmFiles}, cjs bundles: ${cjsFiles}, bundled fonts: ${fontCount}`);

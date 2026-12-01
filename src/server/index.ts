@@ -1,14 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import {
-  ONEX,
-  ONEXEngine,
   SecurityError,
   VERSION,
   extractPages,
   inspectPdf,
   mergePdfs,
   optimizePdf,
+  splitPdf,
   watermarkPdf,
   type DocumentMetadata,
   type LaunchOptions,
@@ -16,6 +15,7 @@ import {
   type RenderOptions,
   type WatermarkOptions,
 } from '../index.js';
+import { createLazyEngine } from '../engine/lazy-engine.js';
 
 export interface ServerOptions {
   host?: string;
@@ -130,20 +130,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   const apiKey = opts.apiKey?.trim() || undefined;
   const maxBodyBytes = opts.maxBodyBytes ?? 20 * 1024 * 1024;
   const startMs = Date.now();
-
-  let engine: ONEXEngine | null = null;
-  let launching: Promise<ONEXEngine> | null = null;
-
-  const getEngine = async (): Promise<ONEXEngine> => {
-    if (engine) return engine;
-    if (!launching) {
-      launching = ONEX.launch(opts.launchOptions ?? {}).then((eng) => {
-        engine = eng;
-        return eng;
-      });
-    }
-    return launching;
-  };
+  const lazy = createLazyEngine(opts.launchOptions ?? {});
 
   const server = http.createServer(async (req, res) => {
     const method = req.method ?? 'GET';
@@ -178,7 +165,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       const body = await readJsonBody(req, maxBodyBytes);
 
       if (urlPath === '/render') {
-        const eng = await getEngine();
+        const eng = await lazy.getEngine();
         const doc = await eng.createDocument();
         try {
           if (typeof body.language === 'string') await doc.setLanguage(body.language);
@@ -241,9 +228,20 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
 
       if (urlPath === '/split') {
         const raw = decodeBase64Pdf(body.pdfBase64);
+        if (typeof body.chunkSize === 'number' || Array.isArray(body.ranges)) {
+          const chunks = splitPdf(raw, {
+            chunkSize: typeof body.chunkSize === 'number' ? body.chunkSize : undefined,
+            ranges: Array.isArray(body.ranges) ? (body.ranges as Array<string | number[]>) : undefined,
+          });
+          sendJson(res, 200, {
+            count: chunks.length,
+            chunksBase64: chunks.map((c) => c.toString('base64')),
+          });
+          return;
+        }
         const pages = body.pages;
         if (typeof pages !== 'string' && !Array.isArray(pages)) {
-          throw new HttpBodyError(400, 'Provide "pages" (e.g. "1-3,5" or [1, 3])');
+          throw new HttpBodyError(400, 'Provide "pages" (e.g. "1-3,5"), "chunkSize", or "ranges"');
         }
         const resSplit = extractPages(raw, pages as string | number[]);
         sendPdf(res, resSplit.bytes, { 'X-ONEX-Page-Count': String(resSplit.pageCount) });
@@ -296,10 +294,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     port: actualPort,
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (engine) {
-        await engine.close();
-        engine = null;
-      }
+      await lazy.close();
     },
   };
 }

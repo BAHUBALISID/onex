@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import readline from 'node:readline';
 import {
   ONEX,
@@ -10,11 +10,13 @@ import {
   inspectPdf,
   mergePdfs,
   optimizePdf,
+  splitPdf,
   watermarkPdf,
   type OptimizationLevel,
   type RenderOptions,
   type WatermarkOptions,
 } from '../index.js';
+import { createLazyEngine } from '../engine/lazy-engine.js';
 import { checkFilePath, resolveSecurity, type ResolvedSecurity, type SecurityOptions } from '../security.js';
 
 export interface McpServerOptions {
@@ -111,14 +113,16 @@ const TOOLS = [
   },
   {
     name: 'onex_split_pdf',
-    description: 'Extract specific pages or ranges (e.g. "1-3,5") from a PDF.',
+    description: 'Extract pages (pages="1-3,5" -> outputPath) or split into chunks (chunkSize -> outputDir).',
     inputSchema: {
       type: 'object',
-      required: ['inputPath', 'outputPath', 'pages'],
+      required: ['inputPath'],
       properties: {
         inputPath: { type: 'string' },
         outputPath: { type: 'string' },
+        outputDir: { type: 'string' },
         pages: { type: 'string' },
+        chunkSize: { type: 'number' },
       },
     },
   },
@@ -233,9 +237,28 @@ async function executeTool(name: string, args: Record<string, unknown>, ctx: Mcp
 
     case 'onex_split_pdf': {
       const buf = await readConfinedInput(args, ctx.security, 'inputPath');
-      const res = extractPages(buf, String(args.pages));
-      const saved = await writeConfinedOutput(String(args.outputPath), res.bytes, ctx.security);
-      return { savedPath: saved, pageCount: res.pageCount };
+      if (typeof args.chunkSize === 'number') {
+        const chunks = splitPdf(buf, { chunkSize: args.chunkSize });
+        if (typeof args.outputDir === 'string' && args.outputDir.trim()) {
+          const outDirAbs = checkFilePath(args.outputDir, ctx.security, process.cwd());
+          const savedPaths: string[] = [];
+          for (let i = 0; i < chunks.length; i++) {
+            const outFile = join(outDirAbs, `part-${i + 1}.pdf`);
+            savedPaths.push(await writeConfinedOutput(outFile, chunks[i], ctx.security));
+          }
+          return { count: chunks.length, savedPaths };
+        }
+        return { count: chunks.length, chunksBase64: chunks.map((c) => c.toString('base64')) };
+      }
+      if (typeof args.pages !== 'string' || !args.pages.trim()) {
+        throw new Error('Provide "pages" (e.g. "1-3,5") or "chunkSize"');
+      }
+      const res = extractPages(buf, args.pages);
+      if (typeof args.outputPath === 'string' && args.outputPath.trim()) {
+        const saved = await writeConfinedOutput(args.outputPath, res.bytes, ctx.security);
+        return { savedPath: saved, pageCount: res.pageCount };
+      }
+      return { pageCount: res.pageCount, pdfBase64: res.bytes.toString('base64') };
     }
 
     case 'onex_watermark_pdf': {
@@ -321,44 +344,30 @@ export async function handleMcpRequest(req: JsonRpcRequest, ctx: McpContext): Pr
 
 export async function startMcpServer(opts: McpServerOptions = {}): Promise<void> {
   const security = resolveSecurity(opts.security);
-  let engine: ONEXEngine | null = null;
-  let launching: Promise<ONEXEngine> | null = null;
+  const lazy = createLazyEngine({ security: opts.security });
+  const ctx: McpContext = { security, getEngine: lazy.getEngine };
 
-  const ctx: McpContext = {
-    security,
-    getEngine: async () => {
-      if (engine) return engine;
-      if (!launching) {
-        launching = ONEX.launch({ security: opts.security }).then((eng) => {
-          engine = eng;
-          return eng;
-        });
+  try {
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: JsonRpcRequest;
+      try {
+        parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      } catch {
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n',
+        );
+        continue;
       }
-      return launching;
-    },
-  };
-
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let parsed: JsonRpcRequest;
-    try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
-    } catch {
-      process.stdout.write(
-        JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n',
-      );
-      continue;
+      const resp = await handleMcpRequest(parsed, ctx);
+      if (resp) {
+        process.stdout.write(JSON.stringify(resp) + '\n');
+      }
     }
-    const resp = await handleMcpRequest(parsed, ctx);
-    if (resp) {
-      process.stdout.write(JSON.stringify(resp) + '\n');
-    }
-  }
-
-  if (engine) {
-    await (engine as ONEXEngine).close();
+  } finally {
+    await lazy.close();
   }
 }
 
