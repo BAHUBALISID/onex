@@ -37,7 +37,7 @@ const engine = await ONEX.launch({ backend: "chromium" });
 const doc = await engine.createDocument();
 
 await doc.setContent(`
-  <h1>माँ गायत्री ज्वेलर्स</h1>
+  <h1>माँ गायत्री</h1>
   <p>Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀</p>
 `);
 
