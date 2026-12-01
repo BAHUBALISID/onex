@@ -5,7 +5,7 @@
 ONEX renders **any language** — Hindi, Arabic, Urdu, Chinese, Japanese, Korean, Thai, Hebrew, emoji and 160+ more scripts — into small, valid, searchable PDFs, and optimizes them with its own PDF pipeline.
 
 ```
-"माँ गायत्री ज्वेलर्स — Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳"
+"माँ— Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳"
 ```
 renders with correct shaping, and extracts back **character-perfect**.
 
@@ -37,7 +37,7 @@ const engine = await ONEX.launch({ backend: "chromium" });
 const doc = await engine.createDocument();
 
 await doc.setContent(`
-  <h1>माँ गायत्री ज्वेलर्स</h1>
+  <h1>माँ</h1>
   <p>Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀</p>
 `);
 
