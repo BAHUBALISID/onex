@@ -19,9 +19,7 @@ export interface RegisteredFont {
   weight: number;
   italic: boolean;
   colorTables: string[];
-  /** Sorted list of covered code points (binary-searchable). */
   codePoints: Uint32Array;
-  /** Script -> covered/total ratio for quick diagnostics. */
   scriptCoverage: Map<ScriptCode, { covered: number; total: number }>;
   info: FontInfo;
 }
@@ -52,7 +50,6 @@ function hasCodePoint(sorted: Uint32Array, cp: number): boolean {
   }
   return false;
 }
-
 
 const SCRIPT_SAMPLES: ReadonlyArray<[ScriptCode, number[]]> = [
   ['Latin', [0x41, 0x61, 0xe9, 0x101]],
@@ -165,7 +162,6 @@ export class FontManager {
     return true;
   }
 
-  /** All registered fonts. */
   list(): RegisteredFont[] {
     return [...this.fonts.values()];
   }

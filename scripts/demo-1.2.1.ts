@@ -1,10 +1,8 @@
-/** Visual proof for the user: transparent signature + singlePage long bill. */
 import { writeFile, mkdir } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
 import { inspectPdf } from '../src/inspect/index.js';
 import { ONEX } from '../src/index.js';
 
-/** Same deterministic transparent-PNG writer as the regression test. */
 function makeTransparentPng(width: number, height: number): Buffer {
   const bytes = Buffer.alloc((width * 4 + 1) * height);
   let off = 0;
@@ -52,8 +50,6 @@ function makeTransparentPng(width: number, height: number): Buffer {
   ]);
 }
 
-// Long bilingual bill with a transparent signature image, exactly the
-// user-reported scenario: 45 tall rows + signature at the bottom.
 const rows = Array.from(
   { length: 45 },
   (_, i) =>
@@ -90,13 +86,11 @@ const engine = await ONEX.launch({});
 const doc = await engine.createDocument();
 await doc.setContent(html);
 
-// 1) The fix in action: singlePage + transparent signature.
 const single = await doc.toBuffer({ optimize: 'balanced', singlePage: true });
 await mkdir('/home/z/my-project/download/onex', { recursive: true });
 await writeFile('/home/z/my-project/download/onex/onex-1.2.1-singlepage-demo.pdf', single);
 console.log('singlePage:', inspectPdf(single).pageCount, 'page(s),', single.length, 'bytes');
 
-// 2) Paginated for comparison (the old "tukde" behaviour).
 const paginated = await doc.toBuffer({ optimize: 'balanced' });
 console.log('paginated:  ', inspectPdf(paginated).pageCount, 'page(s),', paginated.length, 'bytes');
 await doc.close();

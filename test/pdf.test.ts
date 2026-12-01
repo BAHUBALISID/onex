@@ -1,7 +1,3 @@
-/**
- * PDF core tests: parser (xref tables + streams + object streams),
- * writer round-trips, filters, validation.
- */
 import { describe, expect, it } from 'vitest';
 import { deflateSync } from 'node:zlib';
 import { parsePdf } from '../src/pdf/parser.js';
@@ -27,7 +23,6 @@ describe('parser', () => {
   });
 
   it('parses a PDF with an xref stream and object streams (ONEX output)', () => {
-    // Round-trip: our own writer produces the modern layout.
     const parsed = parsePdf(SIMPLE_PDF);
     const rewritten = writePdf(parsed, { objectStreams: true });
     const re = parsePdf(rewritten.bytes);
@@ -128,7 +123,6 @@ describe('merge', () => {
 describe('normalizeForCompare', () => {
   it('strips whitespace and NFKC-folds presentation forms', () => {
     expect(normalizeForCompare('a b  c')).toBe('abc');
-    // Arabic presentation form ﻡ folds to م
     expect(normalizeForCompare('ﻡ')).toBe('م');
   });
 });

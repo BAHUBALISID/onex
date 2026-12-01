@@ -1,13 +1,3 @@
-/**
- * Generates src/unicode/script-data.ts from official Unicode UCD Scripts.txt.
- * Data source: https://www.unicode.org/Public/16.0.0/ucd/Scripts.txt (Unicode 16.0.0)
- *
- * The generator merges adjacent ranges with the same script into single
- * entries and emits a compact typed array so runtime lookup is a binary
- * search over flat numbers (no per-codepoint object allocation).
- *
- * Run: node scripts/gen-scripts.mjs   (requires /tmp/Scripts.txt)
- */
 import fs from 'node:fs';
 
 const src = fs.readFileSync('/tmp/Scripts.txt', 'utf8');
@@ -20,12 +10,11 @@ for (const line of src.split('\n')) {
   const lo = parseInt(m[1], 16);
   const hi = m[2] ? parseInt(m[2], 16) : lo;
   const script = m[3];
-  if (script === 'Unknown' || script === 'Common' || script === 'Inherited') continue; // handled by separate logic
+  if (script === 'Unknown' || script === 'Common' || script === 'Inherited') continue;
   ranges.push({ lo, hi, script });
 }
 ranges.sort((a, b) => a.lo - b.lo);
 
-// Merge adjacent/contiguous ranges of the same script
 const merged = [];
 for (const r of ranges) {
   const last = merged[merged.length - 1];
@@ -36,7 +25,6 @@ for (const r of ranges) {
   }
 }
 
-// Flatten to [lo, hi, scriptIndex, ...]
 const scripts = [...new Set(merged.map((r) => r.script))].sort();
 const scriptIndex = new Map(scripts.map((s, i) => [s, i]));
 

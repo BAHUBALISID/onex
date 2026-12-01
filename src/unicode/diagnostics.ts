@@ -1,10 +1,3 @@
-/**
- * ONEX — text diagnostics.
- *
- * Analyzes text before rendering: scripts present, emoji sequences,
- * missing glyph candidates, and per-script coverage against a font set.
- * This powers `document.inspect()` and the CLI `onex fonts` command.
- */
 import { detectScripts, splitIntoScriptRuns, SCRIPT_NAMES } from './scripts.js';
 import { findEmoji, segmentGraphemes } from './emoji.js';
 import type { ScriptCode } from './scripts.js';
@@ -23,19 +16,14 @@ export interface EmojiStats {
 }
 
 export interface TextDiagnostics {
-  /** Total code points in the input. */
   codePoints: number;
-  /** Total extended grapheme clusters (user-perceived characters). */
   graphemes: number;
   scripts: ScriptStats[];
   emoji: EmojiStats[];
-  /** Script runs after Common/Inherited resolution. */
   runs: { script: ScriptCode; direction: 'ltr' | 'rtl'; text: string }[];
-  /** True when both LTR and RTL scripts appear (bidi layout needed). */
   hasMixedDirection: boolean;
 }
 
-/** Full diagnostics for a text sample. */
 export function analyzeText(text: string): TextDiagnostics {
   const scriptCounts = detectScripts(text);
   const emoji = findEmoji(text);

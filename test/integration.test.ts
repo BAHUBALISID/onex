@@ -1,9 +1,3 @@
-/**
- * Integration tests: real Chromium rendering.
- *
- * These verify actual generated PDFs (not screenshots): multilingual text,
- * emoji, size optimization levels, security gates, pagination.
- */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { ONEX, ONEXEngine } from '../src/index.js';
@@ -73,7 +67,6 @@ describe('multilingual rendering', () => {
   it('embeds and subsets fonts', () => {
     const insp = inspectPdf(bytes);
     expect(insp.fonts.length).toBeGreaterThan(0);
-    // every non-Type3 font must be embedded and subsetted
     for (const f of insp.fonts) {
       if (!f.type3) {
         expect(f.embedded, `${f.baseName} embedded`).toBe(true);
@@ -103,7 +96,6 @@ describe('multilingual rendering', () => {
     await doc.toBuffer({ optimize: 'balanced' });
     const text = (await doc.extractText()).join(' ');
     await doc.close();
-    // color emoji render as Type3 with ActualText; extraction keeps Unicode
     expect(text).toContain('😀');
     expect(text).toContain('🇮🇳');
     expect(text).toContain('👨‍👩‍👧‍👦');
@@ -112,7 +104,6 @@ describe('multilingual rendering', () => {
 
   it('renders Devanagari, Arabic, CJK without missing glyphs', () => {
     const insp = inspectPdf(bytes);
-    // more than one font family must be involved (script fallback)
     const families = new Set(insp.fonts.map((f) => f.baseName.replace(/^[A-Z]{6}\+/, '')));
     expect(families.size).toBeGreaterThanOrEqual(2);
   });
@@ -132,7 +123,6 @@ describe('document API', () => {
     await doc.setMargins({ top: 10, bottom: 10, left: 10, right: 10 });
     const buf = await doc.toBuffer({ landscape: true, optimize: 'none' });
     const insp = inspectPdf(buf);
-    // landscape A3: width > height and matches A3 dims
     expect(insp.pageSize).not.toBeNull();
     if (insp.pageSize) {
       expect(insp.pageSize.width).toBeGreaterThan(insp.pageSize.height);
@@ -202,7 +192,6 @@ describe('regression: extraction matches rendered content', () => {
     await doc.setContent(html);
     await doc.toBuffer({ optimize: 'balanced' });
     const text = normalizeForCompare((await doc.extractText()).join(' '));
-    // key content survives rendering + optimization
     expect(text).toContain(normalizeForCompare('माँ गायत्री ज्वेलर्स'));
     expect(text).toContain(normalizeForCompare('GSTIN: 08ABCDE1234F1Z5'));
     expect(text).toContain(normalizeForCompare('सोने की अंगूठी'));

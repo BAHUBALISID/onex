@@ -1,10 +1,3 @@
-/**
- * Stream-integrity tests: the optimizer must never corrupt image streams.
- *
- * Regression for the DCTDecode bug: unsupported filters (JPEG/JPEG2000/fax)
- * used to fall back to raw bytes that were then deflated and stamped with a
- * /FlateDecode header — silently corrupting every JPEG in the document.
- */
 import { describe, expect, it } from 'vitest';
 import { deflateSync } from 'node:zlib';
 import { array, dict, name, ref, type PdfObject, type PdfStream } from '../src/pdf/objects.js';
@@ -13,12 +6,10 @@ import { parsePdf, decodeStream } from '../src/pdf/parser.js';
 import { optimizePdf } from '../src/optimize/index.js';
 import { validatePdf } from '../src/inspect/index.js';
 
-/** Build a stream object literal (objects.ts exports no constructor). */
 function mkStream(dictMap: Map<string, PdfObject>, raw: Buffer): PdfStream {
   return { kind: 'stream', dict: dict(dictMap), raw };
 }
 
-/** Minimal valid PDF wrapper around one stream object (obj 4). */
 function buildPdfWithStream(stmDict: Map<string, PdfObject>, raw: Buffer): Buffer {
   const pages = dict(
     new Map<string, PdfObject>([
@@ -57,13 +48,12 @@ function buildPdfWithStream(stmDict: Map<string, PdfObject>, raw: Buffer): Buffe
   return writePdf(parsed, { objectStreams: false }).bytes;
 }
 
-/** Bytes that look like a JPEG (SOI marker ... EOI marker). */
 function fakeJpeg(size: number): Buffer {
   const buf = Buffer.alloc(size);
-  buf[0] = 0xff; buf[1] = 0xd8; // SOI
-  buf[2] = 0xff; buf[3] = 0xe0; // APP0
+  buf[0] = 0xff; buf[1] = 0xd8;
+  buf[2] = 0xff; buf[3] = 0xe0;
   for (let i = 4; i < size - 2; i++) buf[i] = (i * 7) & 0xff;
-  buf[size - 2] = 0xff; buf[size - 1] = 0xd9; // EOI
+  buf[size - 2] = 0xff; buf[size - 1] = 0xd9;
   return buf;
 }
 
@@ -94,10 +84,8 @@ describe('stream filter passthrough', () => {
     const pdf = buildPdfWithStream(stmDict, jpeg);
     const out = parsePdf(pdf);
     const stm = out.objects.get(4)!.object as any;
-    // The filter must still be DCTDecode, not FlateDecode.
     const filter = stm.dict.map.get('Filter');
     expect(filter && (filter as any).name).toBe('DCTDecode');
-    // The bytes must be byte-identical to the original JPEG.
     expect(stm.raw.equals(jpeg)).toBe(true);
   });
 
@@ -114,7 +102,6 @@ describe('stream filter passthrough', () => {
       ['Length', jpeg.length],
     ]);
     const pdf = buildPdfWithStream(stmDict, jpeg);
-    // Round-trip through the full optimizer at every level.
     for (const level of ['fast', 'balanced', 'maximum'] as const) {
       const { bytes } = optimizePdf(pdf, { level });
       const out = parsePdf(bytes);
@@ -149,13 +136,11 @@ describe('stream filter passthrough', () => {
     const pdf = buildPdfWithStream(stmDict, garbage);
     const out = parsePdf(pdf);
     const stm = out.objects.get(4)!.object as any;
-    // Written back unchanged: same filter, same bytes.
     expect((stm.dict.map.get('Filter') as any).name).toBe('FlateDecode');
     expect(stm.raw.equals(garbage)).toBe(true);
   });
 
   it('handles multi-filter chains with a terminal image codec', () => {
-    // FlateDecode then DCTDecode is unusual but legal: passthrough wins.
     const jpeg = fakeJpeg(1024);
     const stmDict = new Map<string, PdfObject>([
       ['Type', name('XObject')],

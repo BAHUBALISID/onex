@@ -1,17 +1,3 @@
-/**
- * ONEX — PDF optimization pipeline.
- *
- * Levels:
- *   none     — parse and rewrite as-is (structure normalization only)
- *   fast     — stream recompression + object-stream packing + metadata strip
- *   balanced — fast + duplicate stream/object deduplication (default)
- *   maximum  — balanced + best-of zlib levels for the whole file
- *
- * What ONEX deliberately does NOT do:
- *   - rasterize content to images
- *   - strip ToUnicode maps or /ActualText (they keep text searchable)
- *   - remove structure tags or metadata the document explicitly references
- */
 import { createHash } from 'node:crypto';
 import {
   array,
@@ -33,9 +19,7 @@ export type OptimizationLevel = 'none' | 'fast' | 'balanced' | 'maximum';
 
 export interface OptimizeOptions {
   level?: OptimizationLevel;
-  /** Strip the document Info dictionary (title/author/etc.). Default false. */
   stripInfo?: boolean;
-  /** Strip XMP metadata stream. Default true for fast+. */
   stripMetadata?: boolean;
 }
 
@@ -59,10 +43,6 @@ const zlibLevels: Record<OptimizationLevel, number> = {
   maximum: 9,
 };
 
-/**
- * Collect every referenced object number reachable from the trailer Root
- * (plus Info), so unreferenced objects can be dropped safely.
- */
 function collectReachable(parsed: ParsedPdf): Set<number> {
   const reachable = new Set<number>();
   const visit = (obj: PdfObject | undefined, depth = 0): void => {
@@ -92,7 +72,6 @@ function collectReachable(parsed: ParsedPdf): Set<number> {
   return reachable;
 }
 
-/** Content key for duplicate detection (decoded content + type). */
 function objectKey(o: IndirectObject): string {
   if (isStream(o.object)) {
     let data: Buffer;
@@ -112,7 +91,6 @@ function objectKey(o: IndirectObject): string {
   return 'o:' + serializeObject(o.object);
 }
 
-/** Optimize a PDF buffer. Returns the new bytes and a report. */
 export function optimizePdf(
   input: Buffer | ParsedPdf,
   opts: OptimizeOptions = {},
@@ -122,13 +100,11 @@ export function optimizePdf(
   const originalBytes = parsed.bytes.length;
   const objectsBefore = parsed.objects.size;
 
-  // 1. Reachability pruning (all levels).
   const reachable = collectReachable(parsed);
   const kept = new Map<number, IndirectObject>();
   for (const [num, o] of parsed.objects) {
     if (reachable.has(num) || o.object === null) kept.set(num, o);
   }
-  // Always keep objects the trailer points at, even if unreachable above.
   for (const v of parsed.trailer.map.values()) {
     if (isRef(v)) {
       const io = parsed.objects.get(v.num);
@@ -138,8 +114,6 @@ export function optimizePdf(
 
   let duplicateStreamsRemoved = 0;
 
-  // 2. Duplicate stream removal (balanced+): identical streams collapse to
-  //    one object; all references are rewritten to the survivor.
   if (level === 'balanced' || level === 'maximum') {
     const streamKeys = new Map<string, number>();
     const remap = new Map<number, number>();
@@ -184,7 +158,6 @@ export function optimizePdf(
     }
   }
 
-  // 3. Metadata stripping (fast+).
   let metadataStripped = false;
   if (level !== 'none') {
     const stripMeta = opts.stripMetadata !== false;
@@ -199,7 +172,6 @@ export function optimizePdf(
           }
         }
       }
-      // drop the catalog /Metadata reference so no dangling ref remains
       for (const [, o] of kept) {
         if (isDict(o.object) && o.object.map.has('Metadata')) {
           const m = new Map(o.object.map);
@@ -220,7 +192,6 @@ export function optimizePdf(
 
   const streamsRecompressed = level === 'none' ? 0 : [...kept.values()].filter((o) => isStream(o.object)).length;
 
-  // 4. Rewrite with object streams + recompression.
   const working: ParsedPdf = {
     objects: kept,
     trailer: parsed.trailer,
@@ -235,8 +206,6 @@ export function optimizePdf(
 
   let bytes = result.bytes;
   if (level !== 'none') {
-    // Object-stream container overhead can outweigh the savings on tiny
-    // documents; emit a plain-table fallback and keep the smaller output.
     const alt = writePdf(working, { objectStreams: false, compressionLevel: zlibLevels[level] });
     if (alt.bytes.length < bytes.length) bytes = alt.bytes;
   }

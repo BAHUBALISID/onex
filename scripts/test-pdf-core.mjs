@@ -1,5 +1,3 @@
-// Plain-node test runner for the PDF core suite (vitest forks hang in this sandbox).
-// Mirrors test/pdf.test.ts assertions 1:1; exit 0 = all pass.
 import { parsePdf } from '../dist/esm/pdf/parser.js';
 import { writePdf } from '../dist/esm/pdf/writer.js';
 import { inspectPdf, validatePdf, extractText, normalizeForCompare } from '../dist/esm/inspect/index.js';
@@ -14,7 +12,6 @@ const SIMPLE_PDF = Buffer.from(
   'latin1',
 );
 
-// parser
 const parsed = parsePdf(SIMPLE_PDF);
 ok('parses 4 objects', parsed.objects.size === 4);
 const root = parsed.objects.get(1)?.object;
@@ -32,30 +29,23 @@ const escPdf = Buffer.from(
 const escObj = parsePdf(escPdf).objects.get(1)?.object;
 ok('string escapes', escObj?.kind === 'string' && escObj.raw.toString('latin1') === 'a(b)c\n5A');
 
-// writer round-trip validity
 const rw = writePdf(parsePdf(SIMPLE_PDF), {});
 ok('rewrite valid', validatePdf(rw.bytes).valid === true);
 ok('rewrite keeps page', inspectPdf(rw.bytes).pageCount === 1);
 
-// optimizer levels
 for (const level of ['none', 'fast', 'balanced', 'maximum']) {
   const { bytes, report } = optimizePdf(SIMPLE_PDF, { level });
   ok(`optimize ${level} valid`, validatePdf(bytes).valid === true);
   ok(`optimize ${level} count`, report.originalBytes === SIMPLE_PDF.length && report.optimizedBytes === bytes.length);
 }
-// On a tiny file ObjStm overhead can exceed savings; the guaranteed
-// invariant is: balanced never exceeds none by more than the ObjStm header
-// cost, and on real (multilingual) output balanced IS smaller (see benchmarks).
 const a = optimizePdf(SIMPLE_PDF, { level: 'none' });
 const b = optimizePdf(SIMPLE_PDF, { level: 'balanced' });
 ok('balanced within overhead of none', b.report.optimizedBytes <= a.report.optimizedBytes + 64);
 
-// inspect
 const insp = inspectPdf(SIMPLE_PDF);
 ok('page geometry', insp.pageCount === 1 && insp.pdfVersion === '1.4' && insp.pageSize?.width === 612 && insp.pageSize?.height === 792);
 ok('extracts text', extractText(SIMPLE_PDF).join(' ').includes('Hello ONEX'));
 
-// merge
 const merged = mergePdfs([SIMPLE_PDF, SIMPLE_PDF]);
 ok('merge pages', merged.pageCount === 2 && merged.documentCount === 2);
 ok('merge valid', validatePdf(merged.bytes).valid === true);

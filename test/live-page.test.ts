@@ -1,11 +1,3 @@
-/**
- * Puppeteer-parity tests for the live-page API (v1.2.0).
- *
- * These drive a document exactly the way Puppeteer code would: navigate,
- * click, type, wait, intercept, screenshot — then verify that toBuffer()
- * renders the interactive state, that a second render reuses the same live
- * DOM, and that a browser crash mid-session is recovered transparently.
- */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { ONEX, ONEXEngine } from '../src/index.js';
 import { validatePdf, extractText, normalizeForCompare } from '../src/inspect/index.js';
@@ -80,7 +72,6 @@ describe('live page: interactions', () => {
     await doc.click('#reveal');
     const out = await doc.evalOnSelector<string>('#out', (el) => el.textContent);
     expect(out).toBe('Clicked ojaskarigar');
-    // fill cleared then re-typed via keyboard
     await doc.fill('#name', '');
     await doc.type('#name', 'hi', { delay: 5 });
     await doc.press('Tab');
@@ -131,7 +122,6 @@ describe('live page: waits', () => {
           .then(t => { document.getElementById('a').textContent = 'got ' + t; });
       }, 100);
     </script>`);
-    // data: URLs skip network; use a real in-page request via a blob URL.
     await doc.evaluate(() => {
       const blob = new Blob(['{"ok":true}'], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -153,10 +143,10 @@ describe('live page: capture and injection', () => {
     const png = await doc.screenshot({ type: 'png' });
     expect(png.length).toBeGreaterThan(1000);
     expect(png[0]).toBe(0x89);
-    expect(png[1]).toBe(0x50); // PNG magic
+    expect(png[1]).toBe(0x50);
     const jpeg = await doc.screenshot({ type: 'jpeg', quality: 60 });
     expect(jpeg[0]).toBe(0xff);
-    expect(jpeg[1]).toBe(0xd8); // JPEG magic
+    expect(jpeg[1]).toBe(0xd8);
     await doc.close();
   }, 60000);
 
@@ -180,8 +170,6 @@ describe('live page: network and cookies', () => {
     await doc.setContentLive('<p id="r">waiting</p>');
     await doc.interceptRequests(['/api/data'], () => ({ body: '{"value":"INJECTED"}', contentType: 'application/json' }));
     await doc.evaluate(() => {
-      // Absolute URL: the live page sits at about:blank, where relative
-      // paths cannot resolve.
       fetch('https://example.com/api/data').then((r) => r.json()).then((j) => {
         document.getElementById('r')!.textContent = j.value;
       });
@@ -262,7 +250,6 @@ describe('live page: rendering the interactive state', () => {
     await doc.setContentLive(INTERACTIVE);
     await doc.fill('#name', 'first');
     const b1 = await doc.toBuffer({ optimize: 'fast' });
-    // Change state between renders — the second render must see it.
     await doc.fill('#name', 'second');
     const b2 = await doc.toBuffer({ optimize: 'fast' });
     const t1 = normalizeForCompare(extractText(b1).join(' '));
@@ -276,11 +263,8 @@ describe('live page: rendering the interactive state', () => {
     const doc = await engine.createDocument();
     await doc.setContentLive(INTERACTIVE);
     await doc.fill('#name', 'survivor');
-    // Kill the browser out from under the live page.
     await engine.killBrowserForTest();
     await new Promise((r) => setTimeout(r, 200));
-    // The next live operation relaunches the browser and replays the origin
-    // (setContentLive); form state is lost but the PAGE is usable again.
     await doc.fill('#name', 'after-crash');
     const bytes = await doc.toBuffer({ optimize: 'fast' });
     expect(validatePdf(bytes).valid).toBe(true);
@@ -297,11 +281,10 @@ describe('live page: misc parity', () => {
     await doc.setContentLive('<p>page one</p>');
     const bytes = await doc.pdf({ optimize: 'fast' });
     expect(validatePdf(bytes).valid).toBe(true);
-    expect(doc.getUrl()).toBeNull(); // live content, not a URL doc
+    expect(doc.getUrl()).toBeNull();
     await doc.reload();
     expect(await doc.currentUrl()).toContain('about:blank');
     await doc.bringToFront();
-    // setOffline true then false must not wedge the context.
     await doc.setOffline(true);
     await doc.setOffline(false);
     await doc.setContentLive('<p>back online</p>');

@@ -1,15 +1,3 @@
-/**
- * v1.1.1 regression tests: the three bugs that broke the ojaskarigar
- * (CommonJS + setURL + api.qrserver.com) deployment path.
- *
- *  1. CJS bundles could not load dist/fonts/*.ttf: esbuild shims
- *     import.meta.url to __filename, and fileURLToPath(__filename) throws
- *     ERR_INVALID_URL in CommonJS — silently disabling the Hindi fallback.
- *  2. setURL() documents never injected Devanagari fallback fonts because
- *     the check ran against the (empty) source HTML instead of the live DOM.
- *  3. maxImageDpi crashed the whole render on cross-origin images without
- *     CORS (tainted canvas SecurityError from toDataURL).
- */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -33,8 +21,6 @@ afterAll(async () => {
 
 describe('bug 1: bundled fonts load from CJS bundles', () => {
   it('readBundledFont() resolves dist/fonts from the CJS bundle too', () => {
-    // Build a scratch package that requires the real built CJS bundle and
-    // exercises the exact code path that failed: fileURLToPath(__filename).
     const dir = mkdtempSync(join(tmpdir(), 'onex-cjs-'));
     writeFileSync(
       join(dir, 'check.cjs'),
@@ -52,7 +38,6 @@ describe('bug 1: bundled fonts load from CJS bundles', () => {
      `,
     );
     const stdout = execFileSync('node', [join(dir, 'check.cjs')], { encoding: 'utf8' }).trim();
-    // Every bundled font must have loaded with a real byte count.
     for (const part of stdout.split('|')) {
       const [file, size] = part.split(':');
       expect(file).toMatch(/\.ttf$/);
@@ -63,8 +48,6 @@ describe('bug 1: bundled fonts load from CJS bundles', () => {
 
 describe('bug 2: setURL documents get Devanagari fallback fonts', () => {
   it('injects the fallback for Hindi that only appears after navigation', async () => {
-    // The source handed to ONEX contains no Devanagari at all; the page's
-    // own script injects Hindi afterwards — exactly the print-bill.html flow.
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
       <style>body { font-family: 'Inter', Arial, sans-serif; }</style>
       </head><body><div id="app">Loading bill data...</div>
@@ -75,7 +58,6 @@ describe('bug 2: setURL documents get Devanagari fallback fonts', () => {
         }, 150);
       </script></body></html>`;
     const doc = await engine.createDocument();
-    // setContent path: html is known but Latin-only; Hindi arrives late.
     await doc.setContent(html);
     const bytes = await doc.toBuffer({ optimize: 'fast', waitForSelector: 'h1' });
     expect(validatePdf(bytes).valid).toBe(true);
@@ -85,8 +67,6 @@ describe('bug 2: setURL documents get Devanagari fallback fonts', () => {
   }, 60000);
 
   it('uses live DOM text (not source HTML) via the file:// setURL path', async () => {
-    // setURL + file:// exercises the code path where getHtml() is null and
-    // the Devanagari decision must come from the rendered page.
     const dir = mkdtempSync(join(tmpdir(), 'onex-url-'));
     writeFileSync(
       join(dir, 'page.html'),
@@ -110,9 +90,6 @@ describe('bug 2: setURL documents get Devanagari fallback fonts', () => {
 
 describe('bug 3: cross-origin QR images do not crash maxImageDpi', () => {
   it('skips tainted-canvas images and still renders the PDF', async () => {
-    // Simulates api.qrserver.com behavior: an image that is fine to draw but
-    // taints the canvas so toDataURL throws SecurityError. Without the
-    // try/catch this fails the entire doc.toBuffer() call.
     const bigJpeg =
       'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>

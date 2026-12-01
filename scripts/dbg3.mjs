@@ -1,4 +1,3 @@
-// Debug harness 3: instrument parsePdf's readXref call in the built parser.
 import fs from 'node:fs';
 
 let src = fs.readFileSync('dist/esm/pdf/parser.js', 'utf8');

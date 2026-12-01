@@ -1,4 +1,3 @@
-/** Try neutralizing @page via injected override for singlePage. */
 import { inspectPdf } from '../src/inspect/index.js';
 import { ONEX } from '../src/index.js';
 
@@ -12,9 +11,7 @@ const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 const engine = await ONEX.launch({});
 const doc = await engine.createDocument();
 await doc.setContent(html);
-// Mimic what renderPdf would inject for singlePage: neutralize the CSS page
-// size so fragmentation follows the explicit pdf() height instead of A4.
-await (doc as unknown as { live?: unknown }).live; // no-op typing aid
+await (doc as unknown as { live?: unknown }).live;
 const bytes = await doc.toBuffer({
   optimize: 'fast',
   singlePage: true,

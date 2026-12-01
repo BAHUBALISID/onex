@@ -1,5 +1,3 @@
-// Spike 1: does cached Playwright Chromium launch and print a multilingual page to PDF?
-// Decides the whole architecture; keep minimal.
 import { chromium } from 'playwright-core';
 
 const exe = '/home/z/.cache/ms-playwright/chromium-1200/chrome-linux64/chrome';

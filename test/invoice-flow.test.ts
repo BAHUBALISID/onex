@@ -1,15 +1,3 @@
-/**
- * Puppeteer-replacement regression tests: a real bilingual invoice flow.
- *
- * Mirrors how billing frontends actually work: the page loads with a
- * "Loading bill data..." spinner, fetches data, then renders an invoice with
- * a JPEG logo, a PNG signature with alpha, a UPI QR code, and an oversized
- * storefront photo — in Hindi (Devanagari) with conjuncts and the ₹ symbol.
- *
- * Verifies the whole ONEX pipeline: waitForSelector, waitForImages, bundled
- * Devanagari fallback fonts, document.fonts.ready, image re-encoding, and
- * that the optimizer keeps every image stream byte-intact.
- */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { ONEX, ONEXEngine } from '../src/index.js';
@@ -32,7 +20,6 @@ afterAll(async () => {
   await engine.close();
 });
 
-/** Read the fixture and inline its images as data URLs so no file:// access is needed. */
 async function invoiceHtml(): Promise<string> {
   let html = await readFile(new URL('./fixtures/invoice-bilingual.html', import.meta.url), 'utf8');
   const imgDir = new URL('./fixtures/images/', import.meta.url);
@@ -48,7 +35,6 @@ async function invoiceHtml(): Promise<string> {
   return html;
 }
 
-/** Every image XObject in the PDF with its filter, as raw stream bytes. */
 function imageStreams(bytes: Buffer): { filter: string; raw: Buffer }[] {
   const parsed = parsePdf(bytes);
   const out: { filter: string; raw: Buffer }[] = [];
@@ -71,8 +57,6 @@ describe('bilingual invoice (Puppeteer-replacement flow)', () => {
     const html = await invoiceHtml();
     const doc = await engine.createDocument();
     await doc.setContent(html);
-    // The page swaps the spinner for #invoice after ~250ms: without
-    // waitForSelector the PDF would capture "Loading bill data...".
     const bytes = await doc.toBuffer({
       format: 'A4',
       optimize: 'balanced',
@@ -82,10 +66,8 @@ describe('bilingual invoice (Puppeteer-replacement flow)', () => {
       maxImageDpi: 150,
     });
 
-    // 1. Structurally valid.
     expect(validatePdf(bytes).valid).toBe(true);
 
-    // 2. The async invoice content made it in (not the spinner).
     const text = normalizeForCompare((await doc.extractText()).join(' '));
     expect(text).toContain(normalizeForCompare('माँ गायत्री ज्वेलर्स'));
     expect(text).toContain(normalizeForCompare('सोने की अंगूठी'));
@@ -94,39 +76,29 @@ describe('bilingual invoice (Puppeteer-replacement flow)', () => {
     expect(text).toContain(normalizeForCompare('ज्ञ श्र प्र क्ष'));
     expect(text).not.toContain('Loading bill data');
 
-    // 3. Devanagari rendered with real glyphs. On a server with no Hindi
-    //    font this can only come from the bundled fallback; on dev machines
-    //    with a system Devanagari font either source is acceptable — what
-    //    matters is that NO tofu was rendered (extraction above already
-    //    proves the text round-trips, and a missing font would have shown
-    //    .notdef glyphs that break normalized comparison).
     const insp = inspectPdf(bytes);
     expect(insp.fonts.length).toBeGreaterThan(0);
     const anyFontCoversDeva = insp.fonts.some((f) => f.embedded || f.type3);
     expect(anyFontCoversDeva).toBe(true);
 
-    // 4. Images: logo JPEG, signature QR PNGs, re-encoded photo.
     expect(insp.images.length).toBeGreaterThanOrEqual(4);
     const streams = imageStreams(bytes);
     expect(streams.length).toBeGreaterThanOrEqual(4);
 
-    // 5. Optimize again at maximum: JPEG streams must stay byte-identical
-    //    (FlateDecode images legitimately recompress harder at level 9 —
-    //    that is the optimizer doing its job, not corruption).
     const { bytes: maxBytes } = optimizePdf(bytes, { level: 'maximum' });
     const maxStreams = imageStreams(maxBytes);
     expect(maxStreams.length).toBe(streams.length);
     const jpegsA = streams.filter((s) => s.filter === 'DCTDecode').map((s) => s.raw.toString('base64')).sort();
     const jpegsB = maxStreams.filter((s) => s.filter === 'DCTDecode').map((s) => s.raw.toString('base64')).sort();
     expect(jpegsB).toEqual(jpegsA);
-    expect(jpegsA.length).toBeGreaterThanOrEqual(2); // logo + photo
+    expect(jpegsA.length).toBeGreaterThanOrEqual(2);
     for (const s of maxStreams) {
       if (s.filter === 'DCTDecode') {
         const b = s.raw;
         expect(b[0]).toBe(0xff);
-        expect(b[1]).toBe(0xd8); // still starts with a real JPEG SOI
+        expect(b[1]).toBe(0xd8);
         expect(b[b.length - 2]).toBe(0xff);
-        expect(b[b.length - 1]).toBe(0xd9); // and ends with EOI
+        expect(b[b.length - 1]).toBe(0xd9);
       }
     }
     expect(validatePdf(maxBytes).valid).toBe(true);
@@ -161,10 +133,9 @@ describe('bilingual invoice (Puppeteer-replacement flow)', () => {
     const raw = await doc.toBuffer({
       optimize: 'fast',
       waitForSelector: '#invoice',
-      maxImageDpi: 0, // disabled: keep original resolution
+      maxImageDpi: 0,
     });
     expect(validatePdf(capped).valid).toBe(true);
-    // The 3000x2000 photo must shrink substantially at 96 DPI.
     expect(capped.length).toBeLessThan(raw.length);
     await doc.close();
   }, 60000);
@@ -176,7 +147,6 @@ describe('bilingual invoice (Puppeteer-replacement flow)', () => {
     expect(validatePdf(b1).valid).toBe(true);
     await doc.close();
 
-    // Kill the browser process out from under the engine.
     await engine.killBrowserForTest();
     await new Promise((r) => setTimeout(r, 300));
 
@@ -191,9 +161,6 @@ describe('bilingual invoice (Puppeteer-replacement flow)', () => {
   }, 60000);
 
   it('injects bundled Devanagari fonts for pages whose stack lacks Hindi coverage', async () => {
-    // Monospace has no Devanagari coverage in any browser, and the page
-    // declares no Devanagari-capable family — the ONLY way this renders is
-    // via ONEX's injected unicode-range fallback.
     const doc = await engine.createDocument();
     await doc.setContent('<div style="font-family: monospace">क्ष त्र ज्ञ श्र — माँ गायत्री ज्वेलर्स ₹१२३</div>');
     const bytes = await doc.toBuffer({ optimize: 'fast' });
@@ -201,8 +168,6 @@ describe('bilingual invoice (Puppeteer-replacement flow)', () => {
     const text = normalizeForCompare((await doc.extractText()).join(' '));
     expect(text).toContain(normalizeForCompare('माँ गायत्री ज्वेलर्स'));
     const insp = inspectPdf(bytes);
-    // A Devanagari-capable font must have been embedded (bundled Noto Sans
-    // Devanagari, or a system one — either way glyphs came from a real font).
     expect(insp.fonts.length).toBeGreaterThan(1);
     await doc.close();
   }, 60000);

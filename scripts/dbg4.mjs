@@ -1,5 +1,3 @@
-// Debug harness 4: call the exact internal flow with inline copies of the
-// built functions, to find where entries get lost.
 import fs from 'node:fs';
 import { parseObject, decodeStream, Lexer } from '../dist/esm/pdf/parser.js';
 import { isArray, isStream } from '../dist/esm/pdf/objects.js';
@@ -10,7 +8,6 @@ const lex = new Lexer(buf, pos);
 const tok = lex.readToken();
 console.log('tok:', JSON.stringify(tok), 'is xref?', tok === 'xref', 'is digits?', /^\d+$/.test(tok || ''));
 
-// replicate the branch
 lex.pos = pos;
 const numTok = lex.readToken();
 const genTok = lex.readToken();
@@ -21,7 +18,6 @@ console.log('isStream:', isStream(obj));
 if (isStream(obj)) {
   const data = decodeStream(obj.raw, obj.dict);
   console.log('data:', data.length, 'W:', JSON.stringify(obj.dict.map.get('W')), 'Size:', obj.dict.map.get('Size'), 'Index:', JSON.stringify(obj.dict.map.get('Index')));
-  // now replicate parseXrefStreamEntries inline
   const W = obj.dict.map.get('W');
   const w = W.items.filter((x) => typeof x === 'number');
   const size = typeof obj.dict.map.get('Size') === 'number' ? obj.dict.map.get('Size') : 0;

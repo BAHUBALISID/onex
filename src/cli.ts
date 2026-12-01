@@ -1,16 +1,3 @@
-/**
- * ONEX — command-line interface.
- *
- * Commands:
- *   onex render <input.html> <output.pdf>  render HTML to PDF
- *   onex inspect <file.pdf>                 document structure report
- *   onex optimize <in.pdf> <out.pdf>        re-optimize a PDF
- *   onex validate <file.pdf>               structural validation
- *   onex fonts [file]                      list/inspect fonts
- *   onex version                           package version
- *
- * Exit codes: 0 success, 1 runtime error, 2 usage error, 3 security error.
- */
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 

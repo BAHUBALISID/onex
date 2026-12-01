@@ -1,40 +1,17 @@
-/**
- * ONEX — security policy for untrusted rendering.
- *
- * ONEX is designed to run on servers that render user-supplied documents.
- * This module centralizes every security-relevant decision:
- *
- *   - which URLs may be fetched (scheme, host allow/deny lists)
- *   - whether local files may be loaded at all
- *   - path-traversal containment for file access
- *   - hard limits: page count, content size, timeouts, concurrency
- *
- * Fail-closed: anything not explicitly allowed is denied.
- */
 import { statSync } from 'node:fs';
 import { isAbsolute, resolve, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 export interface SecurityOptions {
-  /** Allow loading local file:// content. Default false. */
   allowFileAccess?: boolean;
-  /** Directory that local file loads are confined to (requires allowFileAccess). */
   fileAccessRoot?: string;
-  /** Allowed URL schemes. Default ['https:', 'http:']. */
   allowedSchemes?: string[];
-  /** Host allowlist; when set, only these hosts may be fetched. */
   allowedHosts?: string[];
-  /** Host denylist, checked before the allowlist. */
   blockedHosts?: string[];
-  /** Private/loopback network hosts. Default true (blocks SSRF). */
   blockPrivateNetwork?: boolean;
-  /** Maximum number of PDF pages per document. Default 1000. */
   maxPages?: number;
-  /** Maximum input HTML size in bytes. Default 10 MiB. */
   maxInputBytes?: number;
-  /** Rendering timeout per document in ms. Default 30000. */
   timeoutMs?: number;
-  /** Maximum concurrent renders per engine. Default 4. */
   maxConcurrency?: number;
 }
 
@@ -73,7 +50,6 @@ export class SecurityError extends Error {
   }
 }
 
-/** Merge user options over the defaults. */
 export function resolveSecurity(opts: SecurityOptions = {}): ResolvedSecurity {
   return {
     allowFileAccess: opts.allowFileAccess ?? DEFAULT_SECURITY.allowFileAccess,
@@ -89,9 +65,7 @@ export function resolveSecurity(opts: SecurityOptions = {}): ResolvedSecurity {
   };
 }
 
-/** Hostnames and IP literals that point at private networks. */
 function isPrivateHost(hostname: string): boolean {
-  // new URL('http://[::1]/').hostname keeps the brackets; strip them.
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
   if (h === '0.0.0.0' || h === '::' || h === '::1') return true;
@@ -105,15 +79,10 @@ function isPrivateHost(hostname: string): boolean {
     if (a === 169 && b === 254) return true;
     if (a === 0) return true;
   }
-  // IPv6 unique-local and link-local
   if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
   return false;
 }
 
-/**
- * Validate a URL for fetching. Throws SecurityError when denied.
- * Used for `setURL` targets and for remote resource policies.
- */
 export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): URL {
   let parsed: URL;
   try {
@@ -162,16 +131,10 @@ export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): 
   return parsed;
 }
 
-/**
- * Validate a filesystem path for reading (fonts, HTML inputs). When
- * allowFileAccess is off, only paths inside `roots` (caller-designated
- * trusted directories) are permitted.
- */
 export function checkFilePath(path: string, sec: ResolvedSecurity, ...roots: string[]): string {
-  // resolve() normalizes '..' segments, so traversal collapses before comparison.
   const abs = resolve(path);
   if (sec.allowFileAccess && (!sec.fileAccessRoot || abs.startsWith(resolve(sec.fileAccessRoot)))) {
-    return abs; // broadly allowed
+    return abs;
   }
   for (const root of roots) {
     const r = resolve(root);
@@ -183,7 +146,6 @@ export function checkFilePath(path: string, sec: ResolvedSecurity, ...roots: str
   );
 }
 
-/** Enforce the input size cap on raw HTML content. */
 export function checkInputSize(bytes: number, sec: ResolvedSecurity): void {
   if (bytes > sec.maxInputBytes) {
     throw new SecurityError(
@@ -193,7 +155,6 @@ export function checkInputSize(bytes: number, sec: ResolvedSecurity): void {
   }
 }
 
-/** Verify a file exists and is a regular file, returning its size. */
 export function statFile(path: string): { size: number } {
   let st;
   try {
@@ -207,7 +168,6 @@ export function statFile(path: string): { size: number } {
   return { size: st.size };
 }
 
-/** Convert a local path to a file:// URL honoring the security root. */
 export function pathToConfinedFileUrl(path: string, sec: ResolvedSecurity, ...roots: string[]): URL {
   const abs = checkFilePath(path, sec, ...roots);
   return pathToFileURL(abs);

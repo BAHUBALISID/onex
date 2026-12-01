@@ -1,14 +1,3 @@
-/**
- * ONEX — PDF inspection and text extraction.
- *
- * `inspectPdf` walks the document structure (catalog → pages → resources)
- * and reports pages, fonts, images, and sizes.
- *
- * `extractText` decodes content streams and reconstructs text from
- * Tj/TJ/'/" operators, resolving ToUnicode CMaps for non-ASCII fonts —
- * the same mechanism pdftotext uses, implemented locally so ONEX can
- * verify text integrity without external tools.
- */
 import {
   isArray,
   isDict,
@@ -65,7 +54,6 @@ export interface PdfInspection {
   hasObjectStreams: boolean;
 }
 
-/** Inspect a PDF buffer (or pre-parsed document). */
 export function inspectPdf(input: Buffer | ParsedPdf): PdfInspection {
   const parsed = Buffer.isBuffer(input) ? parsePdf(input) : input;
   const root = deref(parsed, parsed.trailer.map.get('Root'));
@@ -132,7 +120,6 @@ function dedupeFonts(fonts: FontEntry[]): FontEntry[] {
   return out;
 }
 
-/** Recursively walk a page tree node, collecting pages and resources. */
 function walkPageTree(
   parsed: ParsedPdf,
   node: PdfDict,
@@ -171,7 +158,6 @@ function walkPageTree(
       try {
         textLength += decodeStream(s.raw, s.dict).length;
       } catch {
-        // ignore undecodable content
       }
     }
     pages.push({
@@ -203,8 +189,6 @@ function collectResources(parsed: ParsedPdf, res: PdfDict, fonts: FontEntry[], i
       const base = fd.map.get('BaseFont');
       const name = isName(base) ? base.name : '(unnamed)';
       const isType3 = isName(subtype) && subtype.name === 'Type3';
-      // Embedded = the font program (FontFile/2/3) exists, either directly or
-      // in the Type0 DescendantFonts' FontDescriptor.
       const hasProgram = (d: PdfDict): boolean => {
         if (['FontFile', 'FontFile2', 'FontFile3'].some((k) => d.map.has(k))) return true;
         const desc = deref(parsed, d.map.get('FontDescriptor'));
@@ -253,7 +237,6 @@ function collectResources(parsed: ParsedPdf, res: PdfDict, fonts: FontEntry[], i
   }
 }
 
-/** Decode a PDF text string (PDFDocEncoding or UTF-16BE with BOM). */
 export function decodePdfText(raw: Buffer): string {
   if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
     let out = '';
@@ -263,7 +246,6 @@ export function decodePdfText(raw: Buffer): string {
   return raw.toString('latin1');
 }
 
-/** Parse a ToUnicode CMap stream into a cid→string map. */
 function parseToUnicode(data: Buffer): Map<number, string> {
   const text = data.toString('latin1');
   const map = new Map<number, string>();
@@ -301,7 +283,6 @@ function decodeUtf16Hex(hex: string): string {
   return s || String.fromCharCode(parseInt(hex, 16));
 }
 
-/** Extract text from a parsed PDF, one string per page. */
 export function extractText(input: Buffer | ParsedPdf): string[] {
   const parsed = Buffer.isBuffer(input) ? parsePdf(input) : input;
   const root = deref(parsed, parsed.trailer.map.get('Root'));
@@ -331,7 +312,6 @@ function collectLeafPages(parsed: ParsedPdf, node: PdfDict, out: PdfDict[], dept
   }
 }
 
-/** Decode content-stream text operators of one page. */
 function extractPageText(parsed: ParsedPdf, page: PdfDict): string {
   const streams: PdfStream[] = [];
   const contents = deref(parsed, page.map.get('Contents'));
@@ -344,7 +324,6 @@ function extractPageText(parsed: ParsedPdf, page: PdfDict): string {
   }
   if (streams.length === 0) return '';
 
-  // Resource name -> ToUnicode map (null when the font has none).
   const fonts = new Map<string, Map<number, string> | null>();
   const res = deref(parsed, page.map.get('Resources'));
   if (isDict(res)) {
@@ -377,11 +356,6 @@ function extractPageText(parsed: ParsedPdf, page: PdfDict): string {
     }
     result += runContentStream(data, fonts);
   }
-  // Chromium emits one Tj per glyph run with Td moves between them; the
-  // newline separators would shatter words. For integrity verification the
-  // character *content* matters, not layout: drop NULs and collapse
-  // whitespace. Presentation-form glyphs (Arabic shaped forms) are kept
-  // as-is; `normalizeForCompare` handles folding for comparisons.
   return result
     .replace(/\u0000/g, '')
     .replace(/[\n\r\t]|\s{2,}/g, ' ')
@@ -390,22 +364,12 @@ function extractPageText(parsed: ParsedPdf, page: PdfDict): string {
     .trim();
 }
 
-/**
- * Normalize extracted text for comparison with source text: NFKC folds
- * Arabic/Indic presentation forms to logical code points, and all
- * whitespace is removed so glyph-run splits cannot break matching.
- */
 export function normalizeForCompare(text: string): string {
   return text
     .normalize('NFKC')
     .replace(/\s+/g, '');
 }
 
-/**
- * Tolerant content-stream text scanner: handles Tf, Tj, ', " and the
- * string parts of TJ arrays; ignores positioning. Sufficient for text
- * integrity verification, not a layout engine.
- */
 function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> | null>): string {
   const text = data.toString('latin1');
   let out = '';
@@ -437,7 +401,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
           }
           parts.push(val & 0xff);
         } else if (e === 0x0d || e === 0x0a) {
-          // line continuation: swallow an optional \n after \r
           if (e === 0x0d && text.charCodeAt(j + 2) === 0x0a) j++;
         } else parts.push(e);
         j += 2;
@@ -458,9 +421,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
   const actualTextStack: string[] = [];
   const decodeWithMap = (raw: Buffer): string => {
     if (currentMap && currentMap.size > 0) {
-      // CID (Type0) fonts encode 2 bytes per code; simple/Type3 fonts use
-      // 1 byte. Decide per string: if every 2-byte pairing hits the map and
-      // the length is even, use 2-byte decoding; else fall back to 1-byte.
       if (raw.length % 2 === 0 && raw.length > 0) {
         let two = 0;
         let one = 0;
@@ -490,8 +450,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
 
   while (i < n) {
     const c = text[i];
-    // Marked-content span with /ActualText: authoritative Unicode for the
-    // glyphs it encloses. Chromium wraps complex-script runs in these.
     if (c === '/' && text.startsWith('/Span', i)) {
       const atIdx = text.indexOf('/ActualText', i);
       if (atIdx >= 0 && atIdx < i + 200) {
@@ -511,8 +469,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
       }
     }
     if (c === 'E' && text.startsWith('EMC', i)) {
-      // End of marked-content span: emit its ActualText (glyphs inside were
-      // suppressed) and pop.
       const span = actualTextStack.pop();
       if (span !== undefined) out += span;
       i += 3;
@@ -533,7 +489,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
         i = j + 2;
         continue;
       }
-      // string inside a TJ array (operator comes after the array closes)
       let k = next;
       let depthArr = 0;
       while (k < n) {
@@ -552,9 +507,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
       continue;
     }
     if (c === '<') {
-      // Hex string: <4hefds> Tj — find the closing '>' first. '<' may also
-      // start a '<<' dict; those contain no '>' before many tokens, and the
-      // operator check below rejects them safely.
       const close = text.indexOf('>', i);
       if (close < 0) { i++; continue; }
       const hex = text.slice(i + 1, close).replace(/[^0-9A-Fa-f]/g, '');
@@ -574,7 +526,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
         i = j + 1;
         continue;
       }
-      // hex string inside a TJ array
       let k = close + 1;
       let depthArr = 0;
       let emitted = false;
@@ -589,7 +540,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
           break;
         }
         if (ch === 'T' && text[k + 1] === 'j') { i = k + 2; emitted = true; break; }
-        // another string begins before an operator: don't cross it
         if ((ch === '(' || ch === '<') && k > close + 1) break;
         k++;
       }
@@ -624,7 +574,6 @@ function runContentStream(data: Buffer, fonts: Map<string, Map<number, string> |
   return out;
 }
 
-/** Structural validation result. */
 export interface ValidationIssue {
   level: 'error' | 'warning' | 'info';
   message: string;
@@ -674,9 +623,6 @@ export function validatePdf(input: Buffer | ParsedPdf): ValidationResult {
     issues.push({ level: 'warning', message: 'Document is encrypted; ONEX cannot process encrypted files' });
   }
   let dangling = 0;
-  // Walk the object graph with a visited set: PDF page trees are cyclic by
-  // design (Page /Parent -> Pages /Kids -> Page), so an unvisited recursive
-  // walk revisits shared objects exponentially many times.
   const visited = new Set<number>();
   const checkRefs = (obj: PdfObject | undefined, depth = 0): void => {
     if (depth > 100 || obj === undefined || obj === null) return;

@@ -1,16 +1,3 @@
-/**
- * ONEX — PDF byte-level parser.
- *
- * Two-phase design per ISO 32000-1 §7.2–7.5:
- *   Phase 1: follow the xref chain (classic tables and/or xref streams)
- *            and build an index of every object: byte offset or ObjStm slot.
- *   Phase 2: materialize objects on demand (or eagerly for small files)
- *            by parsing at the recorded offset.
- *
- * Supports /FlateDecode with PNG predictors, ASCIIHex and ASCII85 filters,
- * object streams, lenient recovery for broken files (scan for "N G obj"),
- * and never loads more than one object's syntax tree at a time unless asked.
- */
 import { inflateSync } from 'node:zlib';
 import {
   array,
@@ -31,7 +18,6 @@ import {
 
 export class PdfFormatError extends Error {}
 
-/** Whitespace + delimiter bytes per Table 2 of the spec. */
 function isWs(c: number): boolean {
   return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x00 || c === 0x0c;
 }
@@ -61,19 +47,17 @@ export class Lexer {
   skipWsAndComments(): void {
     for (;;) {
       this.skipWhitespace();
-      if (this.peekByte() === 0x25 /* % */) {
+      if (this.peekByte() === 0x25 ) {
         while (this.pos < this.buf.length && this.buf[this.pos] !== 0x0a) this.pos++;
       } else {
         return;
       }
     }
   }
-  /** Read a token: '/Name', '<<', '>>', single delimiters, or regular words. */
   readToken(): string | null {
     this.skipWsAndComments();
     if (this.pos >= this.buf.length) return null;
     const c = this.buf[this.pos];
-    // Two-character tokens: << and >> must be recognized before single delimiters.
     if (c === 0x3c && this.buf[this.pos + 1] === 0x3c) {
       this.pos += 2;
       return '<<';
@@ -82,8 +66,7 @@ export class Lexer {
       this.pos += 2;
       return '>>';
     }
-    // A name is '/' plus its body as ONE token (needed so dict keys parse).
-    if (c === 0x2f /* / */) {
+    if (c === 0x2f ) {
       const start = this.pos;
       this.pos++;
       while (this.pos < this.buf.length && !isWs(this.buf[this.pos]) && !isDelim(this.buf[this.pos])) this.pos++;
@@ -97,7 +80,6 @@ export class Lexer {
     while (this.pos < this.buf.length && !isWs(this.buf[this.pos]) && !isDelim(this.buf[this.pos])) this.pos++;
     return this.buf.toString('latin1', start, this.pos);
   }
-  /** Expect a specific token, throwing on mismatch. */
   expect(tok: string): void {
     const t = this.readToken();
     if (t !== tok) throw new PdfFormatError(`Expected '${tok}' but got '${t}' at offset ${this.pos}`);
@@ -111,7 +93,6 @@ function decodeNameEscape(n: string): string {
   return n.replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
 }
 
-/** Parse one PDF object at the lexer position. */
 export function parseObject(lex: Lexer, level = 0): PdfObject {
   if (level > 64) throw new PdfFormatError('Object nesting too deep');
   const tok = lex.readToken();
@@ -126,7 +107,6 @@ export function parseObject(lex: Lexer, level = 0): PdfObject {
         if (t === '>>') break;
         if (t === null) throw new PdfFormatError('Unterminated dictionary');
         if (t === 'stream' || t === 'endobj') {
-          // dict ended without >> (tolerate); rewind and let caller handle
           lex.pos = save;
           break;
         }
@@ -135,8 +115,6 @@ export function parseObject(lex: Lexer, level = 0): PdfObject {
         map.set(key, parseObject(lex, level + 1));
       }
       const d = dict(map);
-      // A dict followed by the `stream` keyword is a stream object; read its
-      // raw (still-encoded) bytes here so callers always see kind === 'stream'.
       lex.skipWsAndComments();
       const save = lex.pos;
       const kw = lex.readToken();
@@ -155,7 +133,6 @@ export function parseObject(lex: Lexer, level = 0): PdfObject {
         }
         const raw = Buffer.from(lex.buf.subarray(lex.pos, end));
         lex.pos = end;
-        // consume 'endstream' when present
         lex.skipWsAndComments();
         const after = lex.readToken();
         void after;
@@ -183,7 +160,7 @@ export function parseObject(lex: Lexer, level = 0): PdfObject {
       let start = lex.pos;
       while (lex.pos < lex.buf.length) {
         const c = lex.buf[lex.pos];
-        if (c === 0x5c /* \ */) {
+        if (c === 0x5c ) {
           parts.push(lex.buf.subarray(start, lex.pos));
           lex.pos++;
           if (lex.pos >= lex.buf.length) break;
@@ -218,10 +195,10 @@ export function parseObject(lex: Lexer, level = 0): PdfObject {
           }
           lex.pos++;
           start = lex.pos;
-        } else if (c === 0x28 /* ( */) {
+        } else if (c === 0x28 ) {
           depth++;
           lex.pos++;
-        } else if (c === 0x29 /* ) */) {
+        } else if (c === 0x29 ) {
           depth--;
           if (depth === 0) {
             parts.push(lex.buf.subarray(start, lex.pos));
@@ -237,7 +214,7 @@ export function parseObject(lex: Lexer, level = 0): PdfObject {
     }
     case '<': {
       const start = lex.pos;
-      while (lex.pos < lex.buf.length && lex.buf[lex.pos] !== 0x3e /* > */) lex.pos++;
+      while (lex.pos < lex.buf.length && lex.buf[lex.pos] !== 0x3e ) lex.pos++;
       if (lex.pos >= lex.buf.length) throw new PdfFormatError('Unterminated hex string');
       let hex = lex.buf.toString('latin1', start, lex.pos).replace(/[^0-9A-Fa-f]/g, '');
       if (hex.length % 2 === 1) hex += '0';
@@ -247,12 +224,10 @@ export function parseObject(lex: Lexer, level = 0): PdfObject {
       return { kind: 'string', raw: bytes };
     }
     default: {
-      // Names arrive as '/Foo' tokens from readToken.
       if (tok.startsWith('/')) {
         return name(decodeNameEscape(tok.slice(1)));
       }
       if (INT_RE.test(tok) || REAL_RE.test(tok)) {
-        // Possible indirect reference: "N G R"
         if (/^\d+$/.test(tok)) {
           const save = lex.pos;
           const g = lex.readToken();
@@ -287,7 +262,6 @@ function scanForEndstream(buf: Buffer, start: number): number {
   return end;
 }
 
-/** Apply a filter chain (with per-filter decode parms) to raw stream bytes. */
 export function decodeStream(raw: Buffer, d: PdfDict): Buffer {
   const filter = d.map.get('Filter');
   let filters: { name: string; parms?: PdfDict }[] = [];
@@ -335,7 +309,6 @@ export function decodeStream(raw: Buffer, d: PdfDict): Buffer {
   return data;
 }
 
-/** PNG predictors (Predictor >= 10) for cross-reference and ObjStm streams. */
 function applyPredictor(data: Buffer, dp: PdfDict): Buffer {
   const predictor = dp.map.get('Predictor');
   if (typeof predictor !== 'number' || predictor < 10) return data;
@@ -376,7 +349,7 @@ function applyPredictor(data: Buffer, dp: PdfDict): Buffer {
         }
         break;
       default:
-        break; // None
+        break;
     }
     cur.copy(out, r * rowLen);
     prev = cur;
@@ -410,18 +383,14 @@ function decodeAscii85(data: Buffer): Buffer {
   return Buffer.from(out);
 }
 
-/** xref index entry: where to find object `num`. */
 interface XrefEntry {
   num: number;
   gen: number;
-  /** Type 1: byte offset of `N G obj`. */
   offset?: number;
-  /** Type 2: containing object stream number + index within it. */
   objStmNum?: number;
   objStmIdx?: number;
 }
 
-/** Phase 1 result: xref entries + trailer dict values. */
 interface XrefIndex {
   entries: Map<number, XrefEntry>;
   trailer: PdfDict;
@@ -452,9 +421,6 @@ function parseXrefTable(lex: Lexer, entries: Map<number, XrefEntry>): PdfDict | 
     const start = parseInt(t1, 10);
     const count = parseInt(t2, 10);
     for (let i = 0; i < count; i++) {
-      // Each entry is a fixed 20-byte row: "nnnnnnnnnn ggggg n eol".
-      // Rows are exactly 20 bytes; parse by slicing the row rather than
-      // tokenizing, so space-padded offsets decode correctly.
       lex.skipWhitespace();
       const rowStart = lex.pos;
       const row = lex.buf.toString('latin1', rowStart, Math.min(rowStart + 20, lex.buf.length));
@@ -512,7 +478,6 @@ function parseXrefStreamEntries(data: Buffer, d: PdfDict, entries: Map<number, X
   }
 }
 
-/** Read the xref chain starting at `pos`. */
 function readXref(buf: Buffer, pos: number): XrefIndex {
   const entries = new Map<number, XrefEntry>();
   const trailer = dict({});
@@ -527,7 +492,6 @@ function readXref(buf: Buffer, pos: number): XrefIndex {
       parseXrefTable(lex, entries);
       const xrefStm = trailer.map.get('XRefStm');
       if (typeof xrefStm === 'number' && !hybridChecked) {
-        // hybrid file: also read the xref stream
         const hybrid = readXref(buf, xrefStm);
         for (const [n, e] of hybrid.entries) if (!entries.has(n)) entries.set(n, e);
         hybridChecked = true;
@@ -535,11 +499,10 @@ function readXref(buf: Buffer, pos: number): XrefIndex {
       const prev = trailer.map.get('Prev');
       pos = typeof prev === 'number' ? prev : -1;
     } else if (tok !== null && /^\d+$/.test(tok)) {
-      // xref stream object at `pos`: "N G obj << ... >> stream ..."
       lex.pos = pos;
-      const numTok = lex.readToken(); // N (same as tok)
-      const genTok = lex.readToken(); // G
-      const objTok = lex.readToken(); // obj
+      const numTok = lex.readToken();
+      const genTok = lex.readToken();
+      const objTok = lex.readToken();
       if (process.env.ONEX_DEBUG) console.error(`[onex:readXref] stream branch: num=${numTok} gen=${genTok} obj=${objTok}`);
       if (genTok === null || objTok !== 'obj') break;
       void numTok;
@@ -559,7 +522,6 @@ function readXref(buf: Buffer, pos: number): XrefIndex {
   return { entries, trailer };
 }
 
-/** Parse object streams referenced by type-2 entries and materialize their objects. */
 function loadObjectStreams(buf: Buffer, objects: Map<number, IndirectObject>, entries: Map<number, XrefEntry>, loaded: Set<number>): void {
   const objStmNums = new Set<number>();
   for (const e of entries.values()) if (e.objStmNum !== undefined) objStmNums.add(e.objStmNum);
@@ -594,16 +556,13 @@ function loadObjectStreams(buf: Buffer, objects: Map<number, IndirectObject>, en
           const ol = new Lexer(data, offset);
           objects.set(num, { num, gen: 0, object: parseObject(ol, 0), inObjStream: true });
         } catch {
-          // skip malformed slot
         }
       }
     } catch {
-      // skip broken object stream
     }
   }
 }
 
-/** Parse a complete PDF file. */
 export function parsePdf(buf: Buffer): ParsedPdf {
   if (buf.length < 8 || buf.toString('latin1', 0, 5) !== '%PDF-') {
     throw new PdfFormatError('Not a PDF file (missing %PDF- header)');
@@ -644,29 +603,24 @@ export function parsePdf(buf: Buffer): ParsedPdf {
         if (objTok !== 'obj') return;
         void numTok;
         const gen = genTok !== null && /^\d+$/.test(genTok) ? parseInt(genTok, 10) : 0;
-        // parseObject now assembles stream objects (dict + raw bytes) itself.
         const obj = parseObject(lex, 0);
         const save = lex.pos;
         const t = lex.readToken();
         if (t !== 'endobj') lex.pos = save;
         objects.set(e.num, { num: e.num, gen, object: obj, offset: e.offset });
       } catch {
-        // broken object: leave absent
       }
     } else if (e.objStmNum !== undefined) {
       loadObjectStreams(buf, objects, entries, loadedObjStms);
     }
   };
 
-  // Materialize all entries (files we handle are small enough; keeps usage simple).
   for (const e of entries.values()) materialize(e);
 
-  // Recovery when the xref chain was unusable.
   if (objects.size === 0) {
     recoverByScan(buf, objects);
   }
 
-  // Ensure the trailer has a Root; otherwise find the catalog among objects.
   if (!trailerDict.map.get('Root')) {
     for (const o of objects.values()) {
       if (isDict(o.object)) {
@@ -704,16 +658,13 @@ function recoverByScan(buf: Buffer, objects: Map<number, IndirectObject>): void 
     const start = m.index + m[0].length;
     try {
       const lex = new Lexer(buf, start);
-      // parseObject assembles streams (dict + raw) itself now.
       const obj = parseObject(lex, 0);
       objects.set(num, { num, gen, object: obj, offset: m.index });
     } catch {
-      // skip broken object
     }
   }
 }
 
-/** Resolve an object that may sit behind one or more references. */
 export function deref(parsed: ParsedPdf, obj: PdfObject | undefined): PdfObject | undefined {
   let cur = obj;
   for (let i = 0; i < 8 && cur; i++) {
@@ -723,7 +674,6 @@ export function deref(parsed: ParsedPdf, obj: PdfObject | undefined): PdfObject 
   return undefined;
 }
 
-/** Decode a stream object's data (following refs). */
 export function getStreamData(parsed: ParsedPdf, obj: PdfObject | undefined): Buffer | undefined {
   const stream = deref(parsed, obj);
   if (!isStream(stream)) return undefined;

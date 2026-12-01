@@ -1,4 +1,3 @@
-// End-to-end engine test: the full public API against the real Chromium.
 import { ONEX } from '../dist/esm/index.js';
 import { readFile } from 'node:fs/promises';
 

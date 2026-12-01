@@ -1,9 +1,3 @@
-/**
- * ONEX — Emoji detection and grapheme cluster segmentation.
- * Implements extended grapheme cluster boundaries (UAX #29 GB1–GB999) over
- * per-property tables generated from Unicode 16.0 data, plus emoji
- * sequence classification (ZWJ, flags, skin tones, keycaps).
- */
 import {
   EMOJI_HAS_EMOJI, EMOJI_PRESENTATION, EMOJI_MODIFIER, EMOJI_MODIFIER_BASE,
   EMOJI_COMPONENT, EMOJI_EXTPICT,
@@ -11,7 +5,6 @@ import {
   GB_SPACINGMARK, GB_L, GB_V, GB_T, GB_LV, GB_LVT, GB_EXTPICT,
 } from './emoji-data.js';
 
-/** Binary search a flat [lo,hi,lo,hi,...] pair table. */
 function inTable(t: readonly number[], cp: number): boolean {
   let lo = 0;
   let hi = t.length / 2 - 1;
@@ -40,7 +33,6 @@ export function isKeycapBase(cp: number): boolean { return cp === 0x23 || cp ===
 
 function isGcb(cp: number, t: readonly number[]): boolean { return inTable(t, cp); }
 
-/** Segment text into extended grapheme clusters (user-perceived characters). */
 export function segmentGraphemes(text: string): string[] {
   const cps = [...text].map((c) => c.codePointAt(0)!);
   const breaks: boolean[] = new Array(cps.length + 1).fill(false);
@@ -57,16 +49,16 @@ export function segmentGraphemes(text: string): string[] {
   for (let i = 1; i < cps.length; i++) {
     const p = props[i - 1];
     const c = props[i];
-    if (p.cr && c.lf) continue; // GB3
-    if (p.ctl || p.cr || p.lf) { breaks[i] = true; continue; } // GB4
-    if (c.ctl || c.cr || c.lf) { breaks[i] = true; continue; } // GB5
-    if (p.l && (c.l || c.v || c.lv || c.lvt)) continue; // GB6
-    if ((p.lv || p.v) && (c.v || c.t)) continue; // GB7
-    if ((p.lvt || p.t) && c.t) continue; // GB8
-    if (c.ext || c.zwj) continue; // GB9
-    if (c.sm) continue; // GB9a
-    if (p.pre) continue; // GB9b
-    if (p.zwj && c.pict) { // GB11: ExtPict Extend* ZWJ x ExtPict
+    if (p.cr && c.lf) continue;
+    if (p.ctl || p.cr || p.lf) { breaks[i] = true; continue; }
+    if (c.ctl || c.cr || c.lf) { breaks[i] = true; continue; }
+    if (p.l && (c.l || c.v || c.lv || c.lvt)) continue;
+    if ((p.lv || p.v) && (c.v || c.t)) continue;
+    if ((p.lvt || p.t) && c.t) continue;
+    if (c.ext || c.zwj) continue;
+    if (c.sm) continue;
+    if (p.pre) continue;
+    if (p.zwj && c.pict) {
       let j = i - 2;
       let ok = false;
       while (j >= 0) {
@@ -76,13 +68,13 @@ export function segmentGraphemes(text: string): string[] {
       }
       if (ok) continue;
     }
-    if (p.ri && c.ri) { // GB12/13: pair RIs
+    if (p.ri && c.ri) {
       let count = 1;
       let j = i - 2;
       while (j >= 0 && props[j].ri) { count++; j--; }
       if (count % 2 === 1) continue;
     }
-    breaks[i] = true; // GB999
+    breaks[i] = true;
   }
   const clusters: string[] = [];
   let start = 0;

@@ -1,13 +1,7 @@
-// Quick functional check of the font parser against real system fonts.
-// Plain JS (no TS) so it runs with node directly. Imports compiled src via tsx-less approach:
-// we use the TypeScript compiler API? No — we test the parser logic through the built dist.
-// For pre-build checks we run the same assertions through vitest later; here we just
-// exercise the parser by importing the TS through a tiny esbuild transform.
 import { transformSync } from 'esbuild';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 
-// Compile src/fonts/parser.ts to a temp JS file with esbuild (already in node_modules via vitest).
 mkdirSync('/tmp/onex-build', { recursive: true });
 const ts = readFileSync('/home/z/my-project/onex/src/fonts/parser.ts', 'utf8');
 const js = transformSync(ts, { loader: 'ts', format: 'esm' }).code;

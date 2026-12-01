@@ -1,14 +1,3 @@
-/**
- * Generates src/unicode/emoji-data.ts from official Unicode data:
- *  - emoji-data.txt (emoji properties: Emoji, Emoji_Presentation, ...)
- *  - GraphemeBreakProperty.txt (for grapheme cluster segmentation)
- *
- * Sources (Unicode 16.0.0):
- *   https://www.unicode.org/Public/16.0.0/ucd/emoji/emoji-data.txt
- *   https://www.unicode.org/Public/16.0.0/ucd/auxiliary/GraphemeBreakProperty.txt
- *
- * Run: node scripts/gen-emoji.mjs
- */
 import fs from 'node:fs';
 
 function parseRanges(path, wanted) {
@@ -52,7 +41,6 @@ const gbProps = parseRanges('/tmp/GraphemeBreakProperty.txt', [
 ]);
 
 function toFlatTable(ranges, propOrder) {
-  // Merge adjacent ranges with the same prop, then flatten as [lo, hi, propIdx]
   const sorted = [...ranges].sort((a, b) => a.lo - b.lo);
   const merged = [];
   for (const r of sorted) {

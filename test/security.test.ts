@@ -1,7 +1,3 @@
-/**
- * Security tests: URL policy, SSRF protection, path traversal, size limits,
- * unsafe browser switch rejection.
- */
 import { describe, expect, it } from 'vitest';
 import {
   checkUrl,
@@ -53,7 +49,7 @@ describe('URL policy', () => {
       'http://10.0.0.1/',
       'http://192.168.1.1/',
       'http://172.16.0.1/',
-      'http://169.254.169.254/latest/meta-data', // cloud metadata
+      'http://169.254.169.254/latest/meta-data',
       'http://[::1]/',
       'http://0.0.0.0/',
     ]) {

@@ -1,21 +1,3 @@
-/**
- * ONEX — OpenType font file parsing (read-only inspection).
- *
- * Parses the sfnt container (TTF/OTF/TTC) and the tables ONEX needs for
- * coverage analysis and fallback selection:
- *   - `cmap`  : character → glyph mappings (formats 4 and 12)
- *   - `OS/2`  : weight, style, Unicode ranges
- *   - `name`  : family and subfamily names (platform 3 / UTF-16BE)
- *   - `post`  : italic angle / fixed pitch
- *   - `head`  : units per em
- *   - `maxp`  : glyph count
- *   - `CBDT`/`CBLC`, `COLR`/`CPAL`, `SVG `: color glyph detection
- *
- * This is an inspection parser, not a shaping engine: shaping stays with
- * the rendering backend (Chromium/HarfBuzz). Keeping this dependency-free
- * keeps the ONEX core lightweight.
- */
-
 export interface CmapEntry {
   unicode: number;
   glyphId: number;
@@ -39,7 +21,6 @@ export interface FontInfo {
   postScriptName: string;
   fullName: string;
   version: string;
-  /** Path or identifier the font was loaded from. */
   source: string;
   format: 'ttf' | 'otf' | 'ttc' | 'woff2' | 'woff' | 'unknown';
   unitsPerEm: number;
@@ -47,9 +28,7 @@ export interface FontInfo {
   weight: number;
   italic: boolean;
   fixedPitch: boolean;
-  /** Color glyph tables present in the font. */
   colorTables: string[];
-  /** cmap entries (unicode → glyphId), only non-zero glyphs. */
   cmap: CmapEntry[];
   tables: SfntTable[];
 }
@@ -83,12 +62,11 @@ class Reader {
 
 export class FontParseError extends Error {}
 
-/** Detect container format from magic bytes. */
 export function detectFontFormat(buf: Buffer): FontInfo['format'] {
-  if (buf.length >= 4 && buf.readUInt32BE(0) === 0x74746366) return 'ttc'; // 'ttcf'
+  if (buf.length >= 4 && buf.readUInt32BE(0) === 0x74746366) return 'ttc';
   if (buf.length >= 4) {
     const magic = buf.readUInt32BE(0);
-    if (magic === 0x00010000 || magic === 0x4f54544f /* 'OTTO' */) return 'ttf';
+    if (magic === 0x00010000 || magic === 0x4f54544f ) return 'ttf';
   }
   if (buf.length >= 4 && buf.toString('latin1', 0, 4) === 'wOFF') return 'woff';
   if (buf.length >= 4 && buf.toString('latin1', 0, 4) === 'wOF2') return 'woff2';
@@ -108,14 +86,13 @@ function parseSfntDirectory(r: Reader, count: number): SfntTable[] {
 }
 
 function parseCmap(buf: Buffer, table: SfntTable): CmapEntry[] {
-  const r = new Reader(buf).seek(table.offset + 2); // skip version
+  const r = new Reader(buf).seek(table.offset + 2);
   const numTables = r.u16();
   let best: { offset: number; platform: number; encoding: number } | null = null;
   for (let i = 0; i < numTables; i++) {
     const platform = r.u16();
     const encoding = r.u16();
     const offset = r.u32();
-    // Prefer Unicode full repertoire (3,10), then BMP (3,1), then (0,x)
     const score =
       (platform === 3 && encoding === 10) ? 4 :
       (platform === 0 && encoding >= 4 && encoding <= 6) ? 3 :
@@ -128,21 +105,20 @@ function parseCmap(buf: Buffer, table: SfntTable): CmapEntry[] {
   const sub = new Reader(buf).seek(table.offset + best.offset);
   const format = sub.u16();
   if (format === 4) {
-    sub.skip(2); // length
-    sub.skip(2); // language
+    sub.skip(2);
+    sub.skip(2);
     const segCountX2 = sub.u16();
     const segCount = segCountX2 / 2;
-    sub.skip(6); // searchRange, entrySelector, rangeShift
+    sub.skip(6);
     const endCodes: number[] = [];
     for (let i = 0; i < segCount; i++) endCodes.push(sub.u16());
-    sub.skip(2); // reservedPad
+    sub.skip(2);
     const startCodes: number[] = [];
     for (let i = 0; i < segCount; i++) startCodes.push(sub.u16());
     const idDeltas: number[] = [];
     for (let i = 0; i < segCount; i++) idDeltas.push(sub.i16());
     const idRangeOffsets: number[] = [];
     for (let i = 0; i < segCount; i++) idRangeOffsets.push(sub.u16());
-    // Address of idRangeOffsets[i] within the file, for format-4 indirect lookups.
     const idRangeOffsetPos = sub.pos - segCount * 2;
     for (let i = 0; i < segCount; i++) {
       for (let cp = startCodes[i]; cp <= endCodes[i] && cp !== 0xffff; cp++) {
@@ -159,9 +135,9 @@ function parseCmap(buf: Buffer, table: SfntTable): CmapEntry[] {
       }
     }
   } else if (format === 12) {
-    sub.skip(2); // reserved
-    sub.skip(4); // length
-    sub.skip(4); // language
+    sub.skip(2);
+    sub.skip(4);
+    sub.skip(4);
     const nGroups = sub.u32();
     for (let i = 0; i < nGroups; i++) {
       const start = sub.u32();
@@ -170,7 +146,7 @@ function parseCmap(buf: Buffer, table: SfntTable): CmapEntry[] {
       for (let cp = start; cp <= end && entries.length < 200000; cp++) {
         entries.push({ unicode: cp, glyphId: startGid + (cp - start) });
       }
-      if (entries.length >= 200000) break; // sanity cap
+      if (entries.length >= 200000) break;
     }
   }
   return entries;
@@ -222,12 +198,10 @@ function parseOs2(buf: Buffer, table: SfntTable): { weight: number; italic: bool
   void widthClass;
   const fsType = r.u16();
   void fsType;
-  // subscript/superscript etc. — skip to fsSelection via fixed offsets per version
-  r.skip(2 * 5); // ySubscriptXSize..ySuperscriptYSize (5 int16)
-  r.skip(2 * 4); // ySubscriptXOffset..yStrikeoutSize (4 int16)
+  r.skip(2 * 5);
+  r.skip(2 * 4);
   const fsSelection = r.u16();
   if (version >= 1 && r.remaining() > 0) {
-    // ulUnicodeRange1..4 and achVendID follow; nothing needed here.
   }
   return { weight: weightClass, italic: (fsSelection & 1) === 1 };
 }
@@ -237,16 +211,16 @@ function parseHead(buf: Buffer, table: SfntTable): { unitsPerEm: number } {
   const major = r.u16();
   const minor = r.u16();
   void major; void minor;
-  r.skip(4); // fontRevision (Fixed)
-  r.skip(4); // checkSumAdjustment
-  r.skip(4); // magic
-  r.skip(2); // flags
+  r.skip(4);
+  r.skip(4);
+  r.skip(4);
+  r.skip(2);
   return { unitsPerEm: r.u16() };
 }
 
 function parseMaxp(buf: Buffer, table: SfntTable): { glyphCount: number } {
   const r = new Reader(buf).seek(table.offset);
-  r.skip(4); // version
+  r.skip(4);
   return { glyphCount: r.u16() };
 }
 
@@ -257,14 +231,12 @@ function parsePost(buf: Buffer, table: SfntTable): { italicAngle: number; fixedP
   return { italicAngle: italicAngleFixed / 65536, fixedPitch };
 }
 
-/** Parse a font buffer into inspectable FontInfo. */
 export function parseFont(buf: Buffer, source: string): FontInfo {
   const format = detectFontFormat(buf);
   if (format === 'ttc') {
-    // Collection: parse the first font.
     const r = new Reader(buf);
-    r.skip(4); // tag 'ttcf'
-    r.skip(4); // version
+    r.skip(4);
+    r.skip(4);
     const numFonts = r.u32();
     if (numFonts > 0) {
       const first = r.u32();
@@ -273,7 +245,6 @@ export function parseFont(buf: Buffer, source: string): FontInfo {
     throw new FontParseError('Empty font collection');
   }
   if (format === 'woff' || format === 'woff2') {
-    // WOFF containers require decompression; report gracefully.
     throw new FontParseError(
       `WOFF/WOFF2 inspection is not supported yet — convert to TTF/OTF first (got ${format})`,
     );
@@ -291,7 +262,7 @@ function parseSfnt(buf: Buffer, sfntOffset: number, source: string, format: Font
     throw new FontParseError(`Bad sfnt version 0x${sfntVersion.toString(16)}`);
   }
   const numTables = r.u16();
-  r.skip(6); // searchRange, entrySelector, rangeShift
+  r.skip(6);
   const tables = parseSfntDirectory(r, numTables);
   const byTag = new Map(tables.map((t) => [t.tag, t]));
 

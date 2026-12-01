@@ -1,17 +1,3 @@
-/**
- * ONEX 1.2.1 regressions — the two user-reported invoice bugs:
- *
- *  1. "signature ka PNG pura black ho gaya": the oversized-image re-encode
- *     guessed PNG-vs-JPEG from the URL. A signature scanned as a transparent
- *     PNG whose URL never says "png" (QR services, /uploads/1234, data
- *     re-wrapped URLs) was re-encoded to JPEG — and JPEG has no alpha, so
- *     every transparent pixel turned BLACK. Fix: decide from the actual
- *     pixels (getImageData alpha scan), keep anything with alpha as PNG.
- *
- *  2. "page 2 tukdo me phat gaya": long content paginated at the fixed A4
- *     height. Fix: singlePage:true grows ONE page's height to fit all the
- *     content, so a bill of any length renders as one unbroken page.
- */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { ONEX, ONEXEngine } from '../src/index.js';
@@ -29,7 +15,6 @@ afterAll(async () => {
   await engine.close();
 });
 
-/** Inspect the raw bytes of every image XObject (decoded where possible). */
 function imageEntries(bytes: Buffer): {
   filter: string;
   smask: number | null;
@@ -38,9 +23,6 @@ function imageEntries(bytes: Buffer): {
   data: Buffer;
 }[] {
   const parsed: ParsedPdf = parsePdf(bytes);
-  // SMask objects are themselves Image XObjects (grayscale alpha planes);
-  // they ARE the transparency, not a second picture — collect their numbers
-  // so they can be skipped when counting real images.
   const smaskNums = new Set<number>();
   for (const o of parsed.objects.values()) {
     const obj = o.object;
@@ -69,31 +51,26 @@ function imageEntries(bytes: Buffer): {
     try {
       data = decodeStream(obj.raw, obj.dict);
     } catch {
-      /* keep raw */
     }
     out.push({ filter: filterName, smask, width, height, data });
   }
   return out;
 }
 
-/** Deterministic "stroke-like" transparent PNG made without a canvas lib. */
 function makeTransparentPng(width: number, height: number): Buffer {
-  // Minimal PNG writer: RGBA, filter 0 per row, zlib via node's zlib.
   const zlib = require$zlib();
   const bytes = Buffer.alloc((width * 4 + 1) * height);
   let off = 0;
   for (let y = 0; y < height; y++) {
-    bytes[off++] = 0; // filter type 0
+    bytes[off++] = 0;
     for (let x = 0; x < width; x++) {
-      // Signature-like: dark blue ink strokes on transparency. A diagonal
-      // band plus a horizontal tail, everything else fully transparent.
       const inStroke =
         Math.abs(x - y * (width / height) - width / 2) < width / 8 ||
         (y > height * 0.7 && x > width * 0.2 && x < width * 0.8);
       const alpha = inStroke ? 255 : 0;
-      bytes[off++] = 10; // R
-      bytes[off++] = 20; // G
-      bytes[off++] = 90; // B
+      bytes[off++] = 10;
+      bytes[off++] = 20;
+      bytes[off++] = 90;
       bytes[off++] = alpha;
     }
   }
@@ -118,8 +95,8 @@ function makeTransparentPng(width: number, height: number): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr),
@@ -128,7 +105,6 @@ function makeTransparentPng(width: number, height: number): Buffer {
   ]);
 }
 
-// vitest runs ESM; pull zlib in once, lazily.
 import { deflateSync } from 'node:zlib';
 function require$zlib(): { deflateSync: typeof deflateSync } {
   return { deflateSync };
@@ -138,8 +114,6 @@ describe('1.2.1 regressions', () => {
   it(
     'keeps a transparent oversized signature PNG as PNG+SMask (no black box)',
     async () => {
-      // Displayed at 110px wide, a 1600px-wide image is ~10x over the
-      // 200 DPI ceiling -> the re-encode path MUST trigger.
       const png = makeTransparentPng(1600, 600);
       const b64 = png.toString('base64');
       const html = `<!DOCTYPE html><html><head><style>
@@ -156,12 +130,8 @@ describe('1.2.1 regressions', () => {
       const entries = imageEntries(bytes);
       expect(entries.length).toBe(1);
       const img = entries[0];
-      // The transparency must survive: PNG (FlateDecode) + a real SMask, or
-      // an image explicitly marked as having alpha. JPEG (DCTDecode) here
-      // would be the black-box bug.
       expect(img.filter).not.toBe('DCTDecode');
       expect(img.smask).not.toBeNull();
-      // SMask object must itself exist in the PDF.
       if (img.smask !== null) {
         const parsed = parsePdf(bytes);
         expect(parsed.objects.get(img.smask)).toBeDefined();
@@ -199,7 +169,6 @@ describe('1.2.1 regressions', () => {
   it(
     'singlePage renders a very long bill as exactly ONE page',
     async () => {
-      // ~40 tall rows: at A4 842pt, this spans 4-5 paginated pages.
       const rows = Array.from({ length: 40 }, (_, i) => `<li>Item ${i + 1} — सोने की अंगूठी विवरण ₹${(i + 1) * 100}</li>`).join('\n');
       const html = `<!DOCTYPE html><html lang="hi"><head><meta charset="utf-8"><style>
         body { margin: 0; font-family: sans-serif; font-size: 14px; }
@@ -211,23 +180,19 @@ describe('1.2.1 regressions', () => {
       const doc = await engine.createDocument();
       await doc.setContent(html);
 
-      // Paginated: must overflow to multiple pages...
       const paginated = await doc.toBuffer({ optimize: 'fast' });
       const paginatedInfo = inspectPdf(paginated);
       expect(paginatedInfo.pageCount).toBeGreaterThan(1);
 
-      // ...singlePage: exactly one page, tall enough to hold everything.
       const single = await doc.toBuffer({ optimize: 'fast', singlePage: true });
       expect(validatePdf(single).valid).toBe(true);
       const info = inspectPdf(single);
       expect(info.pageCount).toBe(1);
-      // 40 × ~76px rows + heading ≈ 3300px ≈ 2470pt >> A4's 842pt.
       const parsed = parsePdf(single);
       const mediabox = firstMediaBox(parsed);
       expect(mediabox.height).toBeGreaterThan(2000);
-      expect(mediabox.width).toBeGreaterThanOrEqual(590); // A4 width kept
+      expect(mediabox.width).toBeGreaterThanOrEqual(590);
 
-      // Nothing sliced: the last item must be present in the text layer.
       const text = (await doc.extractText()).join(' ');
       expect(text).toContain('Item 40');
       await doc.close();
@@ -255,7 +220,6 @@ describe('1.2.1 regressions', () => {
   );
 });
 
-/** MediaBox of the first page as {width,height} in points. */
 function firstMediaBox(parsed: ParsedPdf): { width: number; height: number } {
   for (const o of parsed.objects.values()) {
     const obj = o.object;

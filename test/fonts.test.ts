@@ -1,6 +1,3 @@
-/**
- * Font engine tests: real font parsing, coverage, fallback, inspection.
- */
 import { describe, expect, it } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -10,7 +7,6 @@ const FIXTURES = new URL('./fixtures/fonts/', import.meta.url);
 const NOTO_DEVA = new URL('NotoSansDevanagari-Regular.ttf', FIXTURES).pathname;
 const NOTO_ARABIC = new URL('NotoSansArabic-Regular.ttf', FIXTURES).pathname;
 const NOTO_TAMIL = new URL('NotoSansTamil-Regular.ttf', FIXTURES).pathname;
-// Noto Color Emoji lives in different directories per distro/image.
 const EMOJI_CANDIDATES = [
   '/usr/share/fonts/truetype/emoji/NotoColorEmoji.ttf',
   '/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf',
@@ -45,7 +41,6 @@ describe('font parser', () => {
   });
 
   it('detects color emoji tables (CBDT/CBLC)', async ({ skip }) => {
-    // System font availability differs per image; skip where absent.
     if (!SYSTEM_EMOJI) skip('Noto Color Emoji not installed on this system');
     const buf = await readFile(SYSTEM_EMOJI);
     const info = parseFont(buf, SYSTEM_EMOJI);
@@ -75,14 +70,13 @@ describe('FontManager', () => {
     const fm = new FontManager();
     const a = await fm.register(NOTO_DEVA, { id: 'one' });
     const b = await fm.register(NOTO_DEVA, { id: 'two' });
-    expect(a).toBe(b); // same underlying registration
+    expect(a).toBe(b);
   });
 
   it('computes text coverage with missing code points', async () => {
     const fm = new FontManager();
     const reg = await fm.register(NOTO_DEVA);
     const result = fm.coverage(reg.id, 'कख A م');
-    // Devanagari covered, Latin A and Arabic م missing
     expect(result.missing).toBe(2);
     expect(result.missingCodePoints).toContain('A'.codePointAt(0)!);
     expect(result.missingCodePoints).toContain('م'.codePointAt(0)!);
@@ -102,15 +96,12 @@ describe('FontManager', () => {
     await fm.register(NOTO_DEVA);
     await fm.register(NOTO_ARABIC);
     fm.setFallback(['Noto Sans Devanagari', 'Noto Sans Arabic']);
-    // Latin font lacks Devanagari; the fallback chain covers it
     const missing = fm.coverage(latin.id, 'कख').missingCodePoints;
     const fb = fm.resolveFallback('Liberation Sans', missing);
     expect(fb?.family).toBe('Noto Sans Devanagari');
-    // Arabic fallback resolves too
     const missingAr = fm.coverage(latin.id, 'مرحبا').missingCodePoints;
     const fbAr = fm.resolveFallback('Liberation Sans', missingAr);
     expect(fbAr?.family).toBe('Noto Sans Arabic');
-    // Tamil registered but not in chain: still resolvable from registry
     await fm.register(NOTO_TAMIL);
     const missingTa = fm.coverage(latin.id, 'கர').missingCodePoints;
     const fbTa = fm.resolveFallback('Liberation Sans', missingTa);

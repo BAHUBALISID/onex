@@ -1,4 +1,3 @@
-// Debug harness 2: instrument materialize in the built parser.
 import fs from 'node:fs';
 
 let src = fs.readFileSync('dist/esm/pdf/parser.js', 'utf8');

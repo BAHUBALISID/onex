@@ -1,7 +1,3 @@
-/**
- * Unicode module tests: script detection, grapheme segmentation, emoji
- * classification, bidi run detection. All against generated Unicode 16 data.
- */
 import { describe, expect, it } from 'vitest';
 import {
   detectScript,
@@ -29,25 +25,25 @@ describe('script detection', () => {
 
   it('detects every script named in the product requirements', () => {
     const samples: Array<[string, string]> = [
-      ['क', 'Devanagari'], // Hindi/Marathi/Nepali
-      ['A', 'Latin'], // English
-      ['م', 'Arabic'], // Arabic/Urdu/Persian
-      ['আ', 'Bengali'], // Bengali
+      ['क', 'Devanagari'],
+      ['A', 'Latin'],
+      ['م', 'Arabic'],
+      ['আ', 'Bengali'],
       ['க', 'Tamil'],
       ['క', 'Telugu'],
       ['ಕ', 'Kannada'],
       ['ക', 'Malayalam'],
       ['ક', 'Gujarati'],
-      ['ਕ', 'Gurmukhi'], // Punjabi
+      ['ਕ', 'Gurmukhi'],
       ['ก', 'Thai'],
       ['ע', 'Hebrew'],
       ['α', 'Greek'],
       ['я', 'Cyrillic'],
-      ['中', 'Han'], // Chinese/Japanese Kanji
+      ['中', 'Han'],
       ['あ', 'Hiragana'],
       ['ア', 'Katakana'],
       ['한', 'Hangul'],
-      ['ገ', 'Ethiopic'], // African scripts
+      ['ገ', 'Ethiopic'],
       ['Ꮳ', 'Cherokee'],
       ['ᐁ', 'Canadian_Aboriginal'],
     ];
@@ -77,7 +73,6 @@ describe('script detection', () => {
     expect(arabicRun?.direction).toBe('rtl');
     const latinRun = runs.find((r) => r.script === 'Latin');
     expect(latinRun?.direction).toBe('ltr');
-    // common chars between same-script neighbours resolve to that script
     const mixed = splitIntoScriptRuns('क १२३ क');
     expect(mixed.every((r) => r.script === 'Devanagari')).toBe(true);
   });
@@ -89,11 +84,8 @@ describe('grapheme segmentation (UAX #29)', () => {
   });
 
   it('keeps Devanagari clusters together', () => {
-    // क + ा is one user-perceived character
     const g = segmentGraphemes('का');
     expect(g.length).toBe(1);
-    // NOTE: क्ष is 2 extended grapheme clusters (virama does not merge in UAX #29);
-    // shaping engines join it visually, but it is 2 clusters by definition.
     expect(segmentGraphemes('क्ष').length).toBe(2);
   });
 
@@ -116,9 +108,7 @@ describe('grapheme segmentation (UAX #29)', () => {
   });
 
   it('handles combining marks and variation selectors', () => {
-    // e + combining acute
     expect(segmentGraphemes('e\u0301')).toHaveLength(1);
-    // ❤ + VS16
     expect(segmentGraphemes('❤️')).toHaveLength(1);
   });
 
@@ -181,8 +171,7 @@ describe('text diagnostics', () => {
 
   it('counts code points vs graphemes differently for emoji text', () => {
     const d = analyzeText('👨‍👩‍👧‍👦');
-    // 4 emoji + 3 ZWJ code points, but ONE grapheme cluster
-    expect(d.codePoints).toBe(7); // 4 emoji + 3 ZWJ
+    expect(d.codePoints).toBe(7);
     expect(d.graphemes).toBe(1);
   });
 });

@@ -1,4 +1,3 @@
-// Pixel-level verification of spike1.pdf: proves (a) text rendered (ink), (b) emoji rendered in COLOR.
 import subprocess from 'node:child_process';
 import fs from 'node:fs';
 
@@ -8,7 +7,6 @@ fs.mkdirSync(out, { recursive: true });
 subprocess.execSync(`pdftoppm -r 60 -png /tmp/spike1.pdf ${out}/page`, { stdio: 'inherit' });
 
 const { execSync } = await import('node:child_process');
-// Python analysis: colored pixel count (saturation) + ink ratio
 const py = `
 from PIL import Image
 im = Image.open('${out}/page-1.png').convert('RGB')
