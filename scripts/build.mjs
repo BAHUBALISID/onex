@@ -2,8 +2,10 @@ import { build } from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(import.meta.dirname, '..');
+// Use ESM path resolution APIs available on the declared Node 18 minimum.
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const versionDefine = JSON.stringify(pkg.version);
@@ -21,6 +23,20 @@ function collectTsFiles(dir) {
     }
   }
   return out;
+}
+
+// Recurse manually because readdirSync's recursive option is unavailable on Node 18.
+function countFilesWithExtension(dir, extension) {
+  let count = 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      count += countFilesWithExtension(full, extension);
+    } else if (entry.isFile() && entry.name.endsWith(extension)) {
+      count++;
+    }
+  }
+  return count;
 }
 
 const entries = {
@@ -96,6 +112,6 @@ for (const f of fs.readdirSync(fontsSrc)) {
 }
 
 console.log('\nbuild complete');
-const esmFiles = fs.readdirSync(path.join(dist, 'esm'), { recursive: true }).filter((f) => String(f).endsWith('.js')).length;
+const esmFiles = countFilesWithExtension(path.join(dist, 'esm'), '.js');
 const cjsFiles = fs.readdirSync(path.join(dist, 'cjs')).length;
 console.log(`esm modules: ${esmFiles}, cjs bundles: ${cjsFiles}, bundled fonts: ${fontCount}`);
