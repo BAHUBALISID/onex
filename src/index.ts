@@ -1,5 +1,13 @@
 /**
- * Onex public engine api 
+ * ONEX — public engine API.
+ *
+ * ONEX.launch() starts (or connects to) a rendering backend and returns an
+ * ONEXEngine. Documents are created per-engine, rendered via the backend,
+ * then optimized with ONEX's own PDF pipeline.
+ *
+ * The default backend is Chromium via playwright-core: the library never
+ * downloads a browser; users point it at an executable (env ONEX_CHROME_PATH,
+ * an explicit executablePath, or a system-installed Chrome/Chromium).
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -35,7 +43,7 @@ import { optimizePdf, type OptimizeReport, type OptimizationLevel } from './opti
 import { inspectPdf, validatePdf, extractText, type PdfInspection, type ValidationResult } from './inspect/index.js';
 import { analyzeText, type TextDiagnostics } from './unicode/index.js';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.1';
 
 export type Backend = 'chromium';
 
@@ -83,6 +91,12 @@ export const PAGE_FORMATS: Record<FormatName, PageSize> = {
   Legal: { width: 612, height: 1008 },
   Tabloid: { width: 792, height: 1224 },
 };
+
+/**
+ * PDF spec caps any page dimension at 14400pt (200in); singlePage heights
+ * are clamped to that so a runaway layout cannot emit an invalid PDF.
+ */
+const MAX_SINGLE_PAGE_HEIGHT_PT = 14400;
 
 /** A length with a unit, e.g. "10mm", "36pt", "1in", "96px", or a bare number (points). */
 export type CssLength = string | number;
@@ -148,6 +162,13 @@ export interface RenderOptions {
   emulateMedia?: 'screen' | 'print';
   /** Scale the rendered page (CSS pixel dimensions). Default 1. */
   scale?: number;
+  /**
+   * Render the whole document onto ONE page whose height grows to fit the
+   * content (auto-height). Long bills/lists never split across pages, so
+   * nothing gets sliced into "tukde". Width stays the format width.
+   * Default false (paginated at the format height).
+   */
+  singlePage?: boolean;
   /**
    * Re-encode oversized raster images (JPEG/PNG <img>) down to this DPI
    * before rendering, to shrink huge logo/signature photos. Default 200.
@@ -1322,18 +1343,37 @@ export class ONEXEngine {
               const maxH = Math.ceil(rect.height * (dpi / 96) * 1.25);
               if (w <= maxW && h <= maxH) continue;
               const scale = Math.min(maxW / w, maxH / h);
-              const isPng = (img.currentSrc || img.src || '').includes('image/png') || img.src.startsWith('data:image/png');
               jobs.push(
                 (async () => {
                   try {
                     const c = document.createElement('canvas');
                     c.width = Math.max(1, Math.round(w * scale));
                     c.height = Math.max(1, Math.round(h * scale));
-                    const ctx = c.getContext('2d');
+                    const ctx = c.getContext('2d', { willReadFrequently: true });
                     if (!ctx) return;
                     ctx.drawImage(img, 0, 0, c.width, c.height);
-                    // PNG with transparency stays PNG; everything else becomes JPEG.
-                    const type = isPng ? 'image/png' : 'image/jpeg';
+                    // Decide the format from the ACTUAL pixels, never from
+                    // the URL/MIME: QR services like api.qrserver.com return
+                    // transparent PNGs whose URL never mentions "png", and
+                    // JPEG has no alpha channel — re-encoding such an image
+                    // turns every transparent pixel into a black box.
+                    let hasAlpha = false;
+                    try {
+                      const data = ctx.getImageData(0, 0, c.width, c.height).data;
+                      for (let i = 3; i < data.length; i += 4) {
+                        if (data[i] < 255) {
+                          hasAlpha = true;
+                          break;
+                        }
+                      }
+                    } catch {
+                      // Tainted canvas (cross-origin without CORS): reading
+                      // pixels is forbidden, so leave the original untouched.
+                      return;
+                    }
+                    // Transparent images stay PNG; fully opaque ones shrink
+                    // further as JPEG with no visual difference.
+                    const type = hasAlpha ? 'image/png' : 'image/jpeg';
                     const url = c.toDataURL(type, type === 'image/jpeg' ? q : undefined);
                     img.src = url;
                     // Wait until the swapped src is actually decoded so the
@@ -1381,27 +1421,115 @@ export class ONEXEngine {
       // Invoices/bills are designed full-bleed: default margins are 0.
       const margins = opts.margins ?? { top: 0, bottom: 0, left: 0, right: 0 };
 
-      const pdfBuffer = await page.pdf({
-        // Chromium accepts in/mm/px but rejects 'pt'; convert points → inches.
-        width: `${(size.width / 72).toFixed(3)}in`,
-        height: `${(size.height / 72).toFixed(3)}in`,
-        landscape,
-        margin: {
-          top: toChromiumLength(margins.top, 0),
-          bottom: toChromiumLength(margins.bottom, 0),
-          left: toChromiumLength(margins.left, 0),
-          right: toChromiumLength(margins.right, 0),
-        },
-        printBackground: opts.printBackground ?? true,
-        preferCSSPageSize: opts.preferCSSPageSize ?? true,
-        displayHeaderFooter: Boolean(opts.headerTemplate || opts.footerTemplate),
-        headerTemplate: opts.headerTemplate,
-        footerTemplate: opts.footerTemplate,
-        tagged: opts.tagged ?? false,
-        scale: opts.scale && opts.scale > 0 && opts.scale <= 2 ? opts.scale : 1,
-      });
+      // singlePage: grow one page's height to fit ALL the content so long
+      // bills never split into fragments. Chromium lays print content out at
+      // the paper's content-box width in CSS px (1px = 0.75pt), times the
+      // print scale, and landscape swaps the paper sides — so the height is
+      // measured at exactly that width (not the screen viewport, where the
+      // reflow would be different and the estimate wrong).
+      let pdfHeightPt = size.height;
+      if (opts.singlePage === true) {
+        // A CSS `@page { size: A4 }` rule fixes the FRAGMENTATION box to
+        // that sheet even when page.pdf() gets an explicit taller height:
+        // the document still breaks at every 842pt. The auto-height page
+        // must neutralize it so fragmentation follows the pdf() height.
+        await page.addStyleTag({
+          content:
+            '@page { size: auto !important; margin: 0 !important; }',
+        });
+        const scale = opts.scale && opts.scale > 0 && opts.scale <= 2 ? opts.scale : 1;
+        const marginTopPt = cssLengthToPt(margins.top, 0);
+        const marginBottomPt = cssLengthToPt(margins.bottom, 0);
+        const marginLeftPt = cssLengthToPt(margins.left, 0);
+        const marginRightPt = cssLengthToPt(margins.right, 0);
+        const paperWidthPt = landscape ? size.height : size.width;
+        // Chromium's print scale shrinks the PAINT, so the CSS layout
+        // viewport grows to (paper content width ÷ scale): at 0.5 scale a
+        // 595pt-wide sheet lays out ~1587 CSS px of content.
+        const layoutWidthPx = Math.max(
+          1,
+          Math.round((paperWidthPt - marginLeftPt - marginRightPt) / 0.75 / scale),
+        );
+        // Fresh scratch pages have no prior media emulation and are torn down
+        // after the render, so pinning print media is free and matches what
+        // page.pdf() uses anyway. A reused live page may carry a user-set
+        // emulation (doc.emulateMediaType) — never clobber it; measuring at
+        // the active media only ever over-estimates (screen styles usually
+        // show more), which is the safe direction for a growing page.
+        if (!reusedLive && opts.emulateMedia !== 'screen') {
+          await page.emulateMedia({ media: 'print' });
+        }
+        const prevViewport = page.viewportSize();
+        await page.setViewportSize({ ...(prevViewport ?? { width: 1280, height: 720 }), width: layoutWidthPx });
+        // Let the reflow settle before reading scrollHeight.
+        await page.evaluate(
+          () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+        );
+        const contentHeightPx = await page.evaluate(() => {
+          const body = document.body;
+          const html = document.documentElement;
+          const bodyScroll = body ? Math.max(body.scrollHeight, body.offsetHeight) : 0;
+          const htmlScroll = Math.max(html.scrollHeight, html.offsetHeight, html.clientHeight);
+          return Math.max(bodyScroll, htmlScroll);
+        });
+        if (prevViewport) await page.setViewportSize(prevViewport);
+        // The layout px are painted at `scale` onto paper: printed pt =
+        // px × 0.75 × scale (scale 0.5 lays out ~1587px on a 595pt A4 and
+        // paints them back to 595pt). Both CSS and Chromium round page
+        // boxes to whole px; +2pt headroom keeps the last line from
+        // spilling onto a phantom page 2.
+        const neededPt = contentHeightPx * 0.75 * scale + marginTopPt + marginBottomPt;
+        pdfHeightPt = Math.min(
+          MAX_SINGLE_PAGE_HEIGHT_PT,
+          Math.max(size.height, Math.ceil(neededPt) + 2),
+        );
+      }
 
-      const bytes = Buffer.from(pdfBuffer);
+      // singlePage needs one unbroken page. Chromium rounds page boxes and
+      // line heights to whole CSS px, so a measured-exact height can still
+      // spill one line onto a phantom page 2. If that happens, bump the
+      // height and re-print — up to 3 attempts, each strictly growing.
+      let pdfBuffer: Buffer;
+      let attempt = 0;
+      let heightPt = pdfHeightPt;
+      for (;;) {
+        pdfBuffer = Buffer.from(
+          await page.pdf({
+            // Chromium accepts in/mm/px but rejects 'pt'; convert points → inches.
+            width: `${(size.width / 72).toFixed(3)}in`,
+            height: `${(heightPt / 72).toFixed(3)}in`,
+            landscape,
+            margin: {
+              top: toChromiumLength(margins.top, 0),
+              bottom: toChromiumLength(margins.bottom, 0),
+              left: toChromiumLength(margins.left, 0),
+              right: toChromiumLength(margins.right, 0),
+            },
+            printBackground: opts.printBackground ?? true,
+            // An @page rule would re-fix the size to the CSS sheet and defeat the
+            // measured auto-height, so singlePage must win over CSS page size.
+            preferCSSPageSize: opts.singlePage === true ? false : (opts.preferCSSPageSize ?? true),
+            displayHeaderFooter: Boolean(opts.headerTemplate || opts.footerTemplate),
+            headerTemplate: opts.headerTemplate,
+            footerTemplate: opts.footerTemplate,
+            tagged: opts.tagged ?? false,
+            scale: opts.scale && opts.scale > 0 && opts.scale <= 2 ? opts.scale : 1,
+          }),
+        );
+        if (opts.singlePage !== true) break;
+        const pages = countPageObjects(pdfBuffer);
+        if (pages <= 1 || attempt >= 2 || heightPt >= MAX_SINGLE_PAGE_HEIGHT_PT) break;
+        // Spilled: add the missing page's worth of height (and a pad). The
+        // second attempt doubles the pad because measurement can only be
+        // off by rounding, never by a full page.
+        heightPt = Math.min(
+          MAX_SINGLE_PAGE_HEIGHT_PT,
+          heightPt + (pages - 1) * size.height + 4,
+        );
+        attempt++;
+      }
+
+      const bytes = pdfBuffer;
       const pageMarkers = countPageObjects(bytes);
       if (pageMarkers > this.security.maxPages) {
         throw new SecurityError(
@@ -1518,6 +1646,18 @@ function toChromiumLength(v: CssLength | undefined, fallbackPt: number): string 
 function ptToInches(pt: number): string {
   if (pt === 0) return '0';
   return `${(pt / 72).toFixed(3)}in`;
+}
+
+/**
+ * Convert a CSS length to PDF points (number = pt). Unlike toChromiumLength
+ * this yields a number, used for the singlePage height math.
+ */
+function cssLengthToPt(v: CssLength | undefined, fallbackPt: number): number {
+  if (v === undefined || v === null) return fallbackPt;
+  if (typeof v === 'number') return v;
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*(pt|px|in|mm|cm|pc)?\s*$/.exec(v);
+  if (!m) throw new Error(`Invalid CSS length: "${v}" (use e.g. "10mm", "36pt", "1in", "96px" or a number)`);
+  return parseFloat(m[1]) * LENGTH_UNITS[m[2] ?? 'pt'];
 }
 
 /** Count "/Type /Page" (not /Pages) objects in the PDF bytes. */

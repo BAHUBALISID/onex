@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.2.1 (2026-12-01)
+
+Two user-reported invoice bugs fixed; suite 111/111.
+
+- **Fixed: transparent PNGs turned into black boxes.** The oversized-image
+  re-encode guessed PNG-vs-JPEG from the image URL; a transparent signature
+  PNG whose URL never says "png" (QR services, `/uploads/1234`, rewritten
+  data URLs) was re-encoded to JPEG — which has no alpha channel — turning
+  every transparent pixel black. The format is now decided from the actual
+  pixels (canvas alpha scan): any image with alpha stays PNG (+SMask), only
+  fully opaque images become JPEG. Works for PNG/WebP/GIF/AVIF sources
+  alike, and tainted (cross-origin, no-CORS) canvases are skipped by
+  detecting the read failure instead of the URL.
+- **New: `singlePage` render option.** Long bills that used to split into
+  page fragments now render as ONE page whose height grows to fit all the
+  content (clamped to the PDF-spec 14400pt / 200in limit). Height is
+  measured on the live layout at the exact print width (not the screen
+  viewport), a CSS `@page { size: … }` rule is neutralized so it cannot
+  re-fragment the document, and a retry loop absorbs Chromium's whole-pixel
+  rounding. Available as `singlePage: true` in `toBuffer()/save()` and
+  `--single-page` on the CLI.
+
 ## 1.2.0 (2026-12-01)
 
 Full Puppeteer-parity live-page API: documents are now interactive pages you

@@ -5,7 +5,7 @@
 ONEX renders **any language** — Hindi, Arabic, Urdu, Chinese, Japanese, Korean, Thai, Hebrew, emoji and 160+ more scripts — into small, valid, searchable PDFs, and optimizes them with its own PDF pipeline.
 
 ```
-"माँ गायत्री — Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳"
+"माँ गायत्री ज्वेलर्स — Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀 👨‍👩‍👧‍👦 🇮🇳"
 ```
 renders with correct shaping, and extracts back **character-perfect**.
 
@@ -37,7 +37,7 @@ const engine = await ONEX.launch({ backend: "chromium" });
 const doc = await engine.createDocument();
 
 await doc.setContent(`
-  <h1>माँ गायत्री</h1>
+  <h1>माँ गायत्री ज्वेलर्स</h1>
   <p>Invoice ₹१२,३४५.५० — مرحبا — こんにちは — 😀</p>
 `);
 
@@ -145,8 +145,9 @@ automatically for Devanagari content (`fallbackFonts: false` to disable).
 | `extraWaitMs` | `0` | extra fixed delay after all other waits |
 | `emulateMedia` | `"print"` | `"screen"` keeps screen CSS for screen-first layouts |
 | `scale` | `1` | CSS pixel scaling (max 2) |
+| `singlePage` | `false` | one page whose height grows to fit ALL content — long bills never split into fragments |
 | `margins` | `0` | per-side CSS lengths: `"10mm"`, `"36pt"`, `"1in"`, `"96px"` or points |
-| `maxImageDpi` | `200` | re-encode oversized images down to this DPI (`0` disables) |
+| `maxImageDpi` | `200` | re-encode oversized images down to this DPI (`0` disables); alpha is detected from pixels, so transparent PNGs stay PNG |
 | `imageQuality` | `0.82` | JPEG quality for re-encoded images |
 | `fallbackFonts` | `true` | inject bundled Devanagari/Latin fallbacks |
 
@@ -180,6 +181,7 @@ See [SECURITY.md](./SECURITY.md).
 
 ```bash
 onex render invoice.html invoice.pdf --optimize balanced --format A4
+onex render longbill.html one.pdf --single-page   # one auto-height page, no splits
 onex inspect invoice.pdf
 onex optimize big.pdf small.pdf --level maximum
 onex validate invoice.pdf
