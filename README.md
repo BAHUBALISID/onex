@@ -24,8 +24,8 @@ npm install @bahubalisid/onex-pdf --registry=https://npm.pkg.github.com/
 **No browser is downloaded at install.** Point ONEX at any Chromium:
 
 ```bash
-export ONEX_CHROME_PATH=/path/to/chrome        # or pass executablePath
-npx playwright install chromium                 # one convenient way to get one
+export ONEX_CHROME_PATH=/path/to/chrome        
+npx playwright install chromium              
 ```
 
 ## Quick start
@@ -57,11 +57,11 @@ await doc.setContent(billHtml); // CSS asks for Inter/Arial; server has no Hindi
 const buffer = await doc.toBuffer({
   format: "A4",
   optimize: "balanced",
-  waitForSelector: "#invoice",     // page fetches bill data after load
-  waitForImages: true,             // logo, signature, UPI QR fully loaded
-  margins: 0,                      // full-bleed bill layout (CSS units ok: "10mm")
-  emulateMedia: "screen",          // keep @media screen CSS
-  maxImageDpi: 150,                // re-encode oversized photos for WhatsApp
+  waitForSelector: "#invoice",    
+  waitForImages: true,             
+  margins: 0,                    
+  emulateMedia: "screen",          
+  maxImageDpi: 150,             
 });
 ```
 
@@ -94,8 +94,8 @@ before `page.pdf()` works here, and `toBuffer()` prints that exact state:
 ```ts
 const doc = await engine.createDocument();
 
-await doc.setContentLive(invoiceHtml);        // or goto(url)
-await doc.waitForSelector("#invoice");        // async data fetched
+await doc.setContentLive(invoiceHtml);       
+await doc.waitForSelector("#invoice");       
 await doc.fill("#customer-note", "धन्यवाद!");
 await doc.click("#apply-discount");
 await doc.waitForFunction(() => window.invoiceReady === true);
@@ -168,9 +168,9 @@ automatically for Devanagari content (`fallbackFonts: false` to disable).
 ```ts
 const engine = await ONEX.launch({
   security: {
-    allowFileAccess: false,          // default
+    allowFileAccess: false,         
     allowedHosts: ["cdn.example.com"],
-    blockPrivateNetwork: true,       // SSRF protection, default
+    blockPrivateNetwork: true,      
     maxPages: 200, timeoutMs: 15000, maxConcurrency: 8,
   },
 });
@@ -181,7 +181,7 @@ See [SECURITY.md](./SECURITY.md).
 
 ```bash
 onex render invoice.html invoice.pdf --optimize balanced --format A4
-onex render longbill.html one.pdf --single-page   # one auto-height page, no splits
+onex render longbill.html one.pdf --single-page  
 onex inspect invoice.pdf
 onex optimize big.pdf small.pdf --level maximum
 onex validate invoice.pdf
