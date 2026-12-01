@@ -313,6 +313,24 @@ Cold browser render time is ~1 s per document; PDF parsing and optimization take
 
 ---
 
+## Contributors
+
+Thanks to everyone who has helped improve **ONEX** ([contributing guide](./CONTRIBUTING.md)):
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/c0d3d3m0n">
+        <img src="https://avatars.githubusercontent.com/u/146560541?v=4" width="72" alt="Mayank Kumar" /><br />
+        <sub><b>Mayank Kumar</b></sub>
+      </a><br />
+      <sub><a href="https://github.com/c0d3d3m0n">@c0d3d3m0n</a> · Node 18 build compatibility (<a href="https://github.com/BAHUBALISID/onex/pull/2">#2</a>)</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## License
 
 [Apache-2.0](./LICENSE). Generated Unicode tables derive from the Unicode Character Database (Unicode License). Bundled and test fonts are Google Noto (SIL Open Font License).

@@ -100,6 +100,12 @@
     "vitest": "^4.1.12"
   },
   "author": "BAHUBALISID",
+  "contributors": [
+    {
+      "name": "Mayank Kumar (@c0d3d3m0n)",
+      "url": "https://github.com/c0d3d3m0n"
+    }
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/BAHUBALISID/onex.git"
