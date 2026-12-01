@@ -1,13 +1,5 @@
 /**
- * ONEX — public engine API.
- *
- * ONEX.launch() starts (or connects to) a rendering backend and returns an
- * ONEXEngine. Documents are created per-engine, rendered via the backend,
- * then optimized with ONEX's own PDF pipeline.
- *
- * The default backend is Chromium via playwright-core: the library never
- * downloads a browser; users point it at an executable (env ONEX_CHROME_PATH,
- * an explicit executablePath, or a system-installed Chrome/Chromium).
+ * Onex public engine api 
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
