@@ -1,7 +1,6 @@
 # Changelog
 
-## 1.2.1 (2026-12-01)
-
+## 1.2.2
 Two user-reported invoice bugs fixed; suite 111/111.
 
 - **Fixed: transparent PNGs turned into black boxes.** The oversized-image
@@ -22,7 +21,7 @@ Two user-reported invoice bugs fixed; suite 111/111.
   rounding. Available as `singlePage: true` in `toBuffer()/save()` and
   `--single-page` on the CLI.
 
-## 1.2.0 (2026-12-01)
+## 1.2.0 
 
 Full Puppeteer-parity live-page API: documents are now interactive pages you
 drive before rendering — click, type, wait, intercept, screenshot — and
@@ -60,7 +59,7 @@ drive before rendering — click, type, wait, intercept, screenshot — and
   live-page renders reuse the document's own page (no reload between
   `toBuffer()` calls — state survives double renders).
 
-## 1.1.1 (2026-12-01)## 1.1.1 (2026-12-01)
+## 1.1.1 ## 1.1.1 
 
 Deployment fixes for the ojaskarigar path (CommonJS backend + `setURL` +
 external QR images). Suite 89/89.
@@ -85,7 +84,7 @@ external QR images). Suite 89/89.
   (`querySelectorAll('*')`), so `innerHTML`-rendered invoice blocks get
   Devanagari coverage for all descendants, not just the root element.
 
-## 1.1.0 (2026-12-01)
+## 1.1.0 
 
 Production readiness: Puppeteer-replacement parity, bundled Hindi fonts, and a
 critical optimizer fix for JPEG images (suite 84/84).
@@ -131,7 +130,7 @@ critical optimizer fix for JPEG images (suite 84/84).
   wait, JPEG/PNG/QR integrity through optimize, image re-encoding, crash
   recovery, CSS-unit margins, screen media emulation).
 
-## 1.0.1 (2026-12-01)
+## 1.0.1 
 
 Audit fixes (full re-verification pass; suite now genuinely green, 72/72):
 
@@ -147,7 +146,7 @@ Audit fixes (full re-verification pass; suite now genuinely green, 72/72):
 - CLI bundle now ships a shebang so the `onex` bin works through `.bin` symlinks.
 - Corrected test-count documentation (83 → 72; the earlier number was wrong).
 
-## 1.0.0 (2026-11-30)
+## 1.0.0 
 
 Initial production release.
 
