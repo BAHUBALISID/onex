@@ -398,4 +398,14 @@ describe('v1.3.1 bug fixes and security hardening', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('keeps package.json metadata ASCII-safe and credits contributors', () => {
+    const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as {
+      description: string;
+      contributors?: Array<{ name: string; url?: string }>;
+    };
+    expect(/^[\x20-\x7e]+$/.test(pkg.description)).toBe(true);
+    expect(pkg.description).not.toContain('â');
+    expect(pkg.contributors?.some((c) => c.name.includes('@c0d3d3m0n'))).toBe(true);
+  });
 });
