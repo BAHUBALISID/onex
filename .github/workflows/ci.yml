@@ -9,11 +9,6 @@ on:
       - 'assets/**'
       - 'LICENSE'
   pull_request:
-    paths-ignore:
-      - '*.md'
-      - 'docs/**'
-      - 'assets/**'
-      - 'LICENSE'
   workflow_dispatch:
 
 concurrency:
