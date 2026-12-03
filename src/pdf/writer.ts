@@ -326,3 +326,102 @@ function serializeStream(stm: PdfStream, level: number): Buffer {
     Buffer.from('\nendstream', 'latin1'),
   ]);
 }
+
+export interface IncrementalUpdateItem {
+  num: number;
+  gen?: number;
+  object?: PdfObject;
+  rawBody?: string | Buffer;
+}
+
+export interface IncrementalWriteResult {
+  bytes: Buffer;
+  offsets: Map<number, number>;
+  xrefOffset: number;
+}
+
+export function writePdfIncremental(
+  basePdf: Buffer,
+  parsed: ParsedPdf,
+  updates: IncrementalUpdateItem[],
+  trailerOverrides: Record<string, PdfObject> = {},
+): IncrementalWriteResult {
+  const chunks: Buffer[] = [basePdf];
+  let pos = basePdf.length;
+  const push = (s: string | Buffer): void => {
+    const b = typeof s === 'string' ? Buffer.from(s, 'latin1') : s;
+    chunks.push(b);
+    pos += b.length;
+  };
+
+  if (pos === 0 || (basePdf[pos - 1] !== 0x0a && basePdf[pos - 1] !== 0x0d)) {
+    push('\n');
+  }
+
+  const offsets = new Map<number, number>();
+  let maxNum = parsed.maxObjNum;
+
+  for (const item of updates) {
+    const gen = item.gen ?? 0;
+    if (item.num > maxNum) maxNum = item.num;
+    offsets.set(item.num, pos);
+    push(`${item.num} ${gen} obj\n`);
+    if (item.rawBody !== undefined) {
+      push(item.rawBody);
+    } else if (item.object !== undefined) {
+      if (isStream(item.object)) {
+        push(serializeStream(item.object, 6));
+      } else {
+        push(serializeObject(item.object));
+      }
+    }
+    push('\nendobj\n');
+  }
+
+  const sortedNums = [...offsets.keys()].sort((a, b) => a - b);
+  const xrefOffset = pos;
+  push('xref\n');
+
+  let idx = 0;
+  while (idx < sortedNums.length) {
+    const start = sortedNums[idx];
+    let count = 1;
+    while (idx + count < sortedNums.length && sortedNums[idx + count] === start + count) {
+      count++;
+    }
+    push(`${start} ${count}\n`);
+    for (let k = 0; k < count; k++) {
+      const off = offsets.get(start + k)!;
+      push(`${String(off).padStart(10, '0')} ${String(0).padStart(5, '0')} n \n`);
+    }
+    idx += count;
+  }
+
+  const size = maxNum + 1;
+  const trailerMap = new Map(parsed.trailer.map);
+  for (const [k, v] of Object.entries(trailerOverrides)) {
+    trailerMap.set(k, v);
+  }
+  trailerMap.delete('XRefStm');
+  trailerMap.delete('W');
+  trailerMap.delete('Type');
+  trailerMap.delete('Index');
+  trailerMap.delete('Length');
+  trailerMap.delete('Filter');
+  trailerMap.set('Size', size);
+  if (parsed.startXref > 0) {
+    trailerMap.set('Prev', parsed.startXref);
+  }
+
+  const trailerParts: string[] = [];
+  for (const [k, v] of trailerMap) {
+    trailerParts.push('/' + escapeName(k) + ' ' + serializeObject(v));
+  }
+  push(`trailer\n<< ${trailerParts.join(' ')} >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+
+  return {
+    bytes: Buffer.concat(chunks),
+    offsets,
+    xrefOffset,
+  };
+}

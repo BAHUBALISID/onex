@@ -3,7 +3,11 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import {
   SecurityError,
   VERSION,
+  attachEInvoice,
+  buildCiiXml,
+  buildRedlinePdf,
   chanakyaToUnicode,
+  diffPdfs,
   enforcePdfA,
   extractInvoiceData,
   extractPages,
@@ -14,16 +18,24 @@ import {
   mergePdfs,
   normalizeLegacyIndicHtml,
   optimizePdf,
+  redactPdf,
+  signPdf,
   splitPdf,
   validatePdfA,
   verifyPdfSignatures,
   watermarkPdf,
+  type CiiInvoiceInput,
+  type DiffGranularity,
   type DocumentMetadata,
+  type DocMdpLevel,
   type LaunchOptions,
   type LegacyFontEncoding,
   type OptimizationLevel,
   type PdfALevel,
+  type PiiCategory,
+  type RedactionRegion,
   type RenderOptions,
+  type RenderVerificationExpectations,
   type WatermarkOptions,
 } from '../index.js';
 import { createLazyEngine } from '../engine/lazy-engine.js';
@@ -246,7 +258,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
 
       if (urlPath === '/pdfa') {
         const raw = decodeBase64Pdf(body.pdfBase64);
-        const level = (body.level === 'PDF/A-1b' ? 'PDF/A-1b' : 'PDF/A-2b') as PdfALevel;
+        const level = (
+          body.level === 'PDF/A-1b' ? 'PDF/A-1b' : body.level === 'PDF/A-3b' ? 'PDF/A-3b' : 'PDF/A-2b'
+        ) as PdfALevel;
         if (body.action === 'enforce') {
           const out = enforcePdfA(raw, {
             level,
@@ -347,6 +361,132 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         };
         const bytes = watermarkPdf(raw, wmOpts);
         sendPdf(res, bytes);
+        return;
+      }
+
+      if (urlPath === '/sign') {
+        const raw = decodeBase64Pdf(body.pdfBase64);
+        let signer: Parameters<typeof signPdf>[1]['signer'];
+        if (typeof body.p12Base64 === 'string' && body.p12Base64.trim()) {
+          signer = {
+            p12Buffer: Buffer.from(body.p12Base64.trim(), 'base64'),
+            passphrase: typeof body.passphrase === 'string' ? body.passphrase : undefined,
+          };
+        } else if (typeof body.keyPem === 'string' && typeof body.certPem === 'string') {
+          signer = {
+            keyPem: body.keyPem,
+            certPem: body.certPem,
+            chainPem: Array.isArray(body.chainPem) ? (body.chainPem as string[]) : undefined,
+            passphrase: typeof body.passphrase === 'string' ? body.passphrase : undefined,
+          };
+        } else {
+          throw new HttpBodyError(400, 'Provide "p12Base64" or both "keyPem" and "certPem"');
+        }
+        const signedBytes = await signPdf(raw, {
+          signer,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+          location: typeof body.location === 'string' ? body.location : undefined,
+          signerName: typeof body.signerName === 'string' ? body.signerName : undefined,
+          tsaUrl: typeof body.tsaUrl === 'string' ? body.tsaUrl : undefined,
+          docMdp:
+            body.docMdp === 'noChanges' || body.docMdp === 'formFillAndSign' || body.docMdp === 'annotate'
+              ? (body.docMdp as DocMdpLevel)
+              : undefined,
+          appearance: body.appearance === false ? false : undefined,
+          security: opts.launchOptions?.security,
+        });
+        sendPdf(res, signedBytes);
+        return;
+      }
+
+      if (urlPath === '/redact') {
+        const raw = decodeBase64Pdf(body.pdfBase64);
+        const searchList: Array<string | RegExp> = Array.isArray(body.search)
+          ? (body.search as unknown[]).filter((x): x is string => typeof x === 'string')
+          : [];
+        const result = redactPdf(raw, {
+          detect: Array.isArray(body.detect) ? (body.detect as PiiCategory[]) : undefined,
+          search: searchList.length > 0 ? searchList : undefined,
+          regions: Array.isArray(body.regions) ? (body.regions as RedactionRegion[]) : undefined,
+          burnIn: body.burnIn !== false,
+          scrubMetadata: body.scrubMetadata !== false,
+          allowModifySigned: body.allowModifySigned === true,
+        });
+        if (body.returnPdf === true) {
+          sendPdf(res, result.bytes, { 'X-ONEX-Redactions': String(result.report.redactions) });
+        } else {
+          sendJson(res, 200, {
+            pdfBase64: result.bytes.toString('base64'),
+            report: result.report,
+          });
+        }
+        return;
+      }
+
+      if (urlPath === '/diff') {
+        const oldRaw = decodeBase64Pdf(body.oldPdfBase64, 'oldPdfBase64');
+        const newRaw = decodeBase64Pdf(body.newPdfBase64, 'newPdfBase64');
+        const granularity = (
+          body.granularity === 'char' || body.granularity === 'line' ? body.granularity : 'word'
+        ) as DiffGranularity;
+        if (body.redline === true) {
+          const redlineBytes = buildRedlinePdf(oldRaw, newRaw, {
+            granularity,
+            allowModifySigned: body.allowModifySigned === true,
+          });
+          sendPdf(res, redlineBytes);
+        } else {
+          sendJson(res, 200, diffPdfs(oldRaw, newRaw, { granularity }));
+        }
+        return;
+      }
+
+      if (urlPath === '/render-verified') {
+        if (typeof body.html !== 'string') throw new HttpBodyError(400, 'Provide "html"');
+        const eng = await lazy.getEngine();
+        const data = body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : {};
+        const rOpts = body.options && typeof body.options === 'object' ? (body.options as RenderOptions) : {};
+        const out = await eng.renderVerified(data, body.html, {
+          ...rOpts,
+          expectations:
+            body.expectations && typeof body.expectations === 'object'
+              ? (body.expectations as RenderVerificationExpectations)
+              : undefined,
+          hmacSecret: typeof body.hmacSecret === 'string' ? body.hmacSecret : undefined,
+          language: typeof body.language === 'string' ? body.language : undefined,
+          metadata: body.metadata && typeof body.metadata === 'object' ? (body.metadata as DocumentMetadata) : undefined,
+        });
+        sendJson(res, 200, {
+          pdfBase64: out.bytes.toString('base64'),
+          verification: out.verification,
+          manifest: out.manifest,
+        });
+        return;
+      }
+
+      if (urlPath === '/einvoice') {
+        if (typeof body.html !== 'string' || !body.invoiceData || typeof body.invoiceData !== 'object') {
+          throw new HttpBodyError(400, 'Provide "invoiceData" and "html"');
+        }
+        const eng = await lazy.getEngine();
+        const rOpts = body.options && typeof body.options === 'object' ? (body.options as RenderOptions) : {};
+        const out = await eng.renderEInvoice(body.invoiceData as CiiInvoiceInput, body.html, {
+          ...rOpts,
+          cii: body.cii && typeof body.cii === 'object' ? (body.cii as { profile?: 'factur-x-minimum' | 'en16931' }) : undefined,
+          indiaQr:
+            body.indiaQr && typeof body.indiaQr === 'object'
+              ? (body.indiaQr as { irpPayload: string; publicKeyPem?: string; verifySignature?: boolean })
+              : undefined,
+        });
+        void attachEInvoice;
+        void buildCiiXml;
+        sendJson(res, 200, {
+          pdfBase64: out.bytes.toString('base64'),
+          xml: out.xml,
+          validation: out.validation,
+          qrDecoded: out.qrDecoded,
+          roundTrip: out.roundTrip,
+        });
         return;
       }
 

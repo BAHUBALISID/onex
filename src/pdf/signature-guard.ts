@@ -1,4 +1,5 @@
 import { isDict, isName, type ParsedPdf } from './objects.js';
+import { deref } from './parser.js';
 import { SecurityError } from '../security.js';
 
 export function isParsedPdfSigned(parsed: ParsedPdf): boolean {
@@ -7,6 +8,14 @@ export function isParsedPdfSigned(parsed: ParsedPdf): boolean {
     const t = io.object.map.get('Type');
     if (isName(t) && t.name === 'Sig' && io.object.map.has('ByteRange') && io.object.map.has('Contents')) {
       return true;
+    }
+    const sub = io.object.map.get('Subtype');
+    const ft = io.object.map.get('FT');
+    if (isName(sub) && sub.name === 'Widget' && isName(ft) && ft.name === 'Sig') {
+      const val = deref(parsed, io.object.map.get('V'));
+      if (isDict(val) && val.map.has('ByteRange') && val.map.has('Contents')) {
+        return true;
+      }
     }
   }
   return false;

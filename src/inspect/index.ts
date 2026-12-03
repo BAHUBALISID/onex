@@ -787,3 +787,13 @@ export {
   type ExtractedInvoiceItem,
   type ExtractedInvoiceData,
 } from '../extract/tables.js';
+export {
+  diffPdfs,
+  buildRedlinePdf,
+  type DiffGranularity,
+  type DiffPdfOptions,
+  type PdfDiffChange,
+  type PdfResourceDiffItem,
+  type PdfPageTextDiff,
+  type PdfDiffResult,
+} from './diff.js';

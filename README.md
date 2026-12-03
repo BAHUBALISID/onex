@@ -21,6 +21,8 @@
     <a href="#1-line-puppeteer-drop-in-migration">Puppeteer Adapter</a> ·
     <a href="#pdf-post-processing-pure-js">PDF Tools</a> ·
     <a href="#http-microservice--mcp-server">Server &amp; MCP</a> ·
+    <a href="https://bahubalisid.github.io/onex/">Docs &amp; Deep Analysis</a> ·
+    <a href="./wiki/Home.md">Wiki</a> ·
     <a href="./SECURITY.md">Security</a> ·
     <a href="./CHANGELOG.md">Changelog</a>
   </p>
@@ -231,6 +233,11 @@ Available endpoints:
 - `POST /merge` (`{ pdfsBase64, title?, deduplicateResources?, allowModifySigned? }` -> `application/pdf`)
 - `POST /split` (`{ pdfBase64, pages?, ranges?, chunkSize?, allowModifySigned? }` -> `application/pdf` or `{ count, chunksBase64 }`)
 - `POST /watermark` (`{ pdfBase64, text, opacity?, fontSize?, angle?, position?, allowModifySigned? }` -> `application/pdf`)
+- `POST /sign` (`{ pdfBase64, p12Base64 | keyPem + certPem, passphrase?, reason?, location?, docMdp?, tsaUrl? }` -> signed `application/pdf`)
+- `POST /redact` (`{ pdfBase64, detect?, search?, regions?, burnIn?, scrubMetadata?, returnPdf? }` -> `{ pdfBase64, report }`)
+- `POST /diff` (`{ oldPdfBase64, newPdfBase64, granularity?, redline? }` -> diff JSON or redline `application/pdf`)
+- `POST /render-verified` (`{ html, data?, expectations?, hmacSecret?, options? }` -> `{ pdfBase64, verification, manifest }`)
+- `POST /einvoice` (`{ invoiceData, html, cii?, indiaQr?, options? }` -> `{ pdfBase64, xml, validation, qrDecoded, roundTrip }`)
 
 ### Run as an MCP Server (for AI Agents)
 
@@ -238,7 +245,7 @@ Available endpoints:
 onex mcp
 ```
 
-Exposes `onex_doctor`, `onex_render_pdf`, `onex_inspect_pdf`, `onex_extract_text`, `onex_extract_tables`, `onex_inspect_scan`, `onex_verify_signatures`, `onex_pdfa`, `onex_convert_legacy`, `onex_optimize_pdf`, `onex_merge_pdfs`, `onex_split_pdf`, and `onex_watermark_pdf` over stdio JSON-RPC 2.0 with strict path confinement.
+Exposes `onex_doctor`, `onex_render_pdf`, `onex_inspect_pdf`, `onex_extract_text`, `onex_extract_tables`, `onex_inspect_scan`, `onex_verify_signatures`, `onex_pdfa`, `onex_convert_legacy`, `onex_optimize_pdf`, `onex_merge_pdfs`, `onex_split_pdf`, `onex_watermark_pdf`, `onex_sign_pdf`, `onex_redact_pdf`, `onex_diff_pdfs`, `onex_render_verified`, and `onex_render_einvoice` over stdio JSON-RPC 2.0 with strict path confinement.
 
 ---
 
@@ -263,7 +270,7 @@ Exposes `onex_doctor`, `onex_render_pdf`, `onex_inspect_pdf`, `onex_extract_text
 | `pageNumbers` | `false` | Custom/default footer pagination (`true` or `{ format, fontSize, color, align }`) |
 | `maxBytes` | — | Target maximum PDF byte budget via progressive image downsampling + maximum optimization |
 | `grayscaleImages` | `false` | Convert raster `<img>` assets to grayscale before embedding |
-| `pdfA` | — | Post-process rendered PDF into compliant `"PDF/A-1b"` or `"PDF/A-2b"` |
+| `pdfA` | — | Post-process rendered PDF into compliant `"PDF/A-1b"`, `"PDF/A-2b"`, or `"PDF/A-3b"` |
 | `convertLegacyFonts` | `"auto"` | Automatically normalize Kruti Dev & Chanakya HTML spans into Unicode Devanagari (`false` disables) |
 
 ---
@@ -286,7 +293,12 @@ onex render report.html out.pdf --report --page-numbers --pdfa PDF/A-2b --max-by
 onex tables invoice.pdf --invoice
 onex scan-quality upload.pdf
 onex verify-signatures tender.pdf
-onex pdfa raw.pdf archival.pdf --level PDF/A-2b --enforce
+onex pdfa raw.pdf archival.pdf --level PDF/A-3b --enforce
+onex sign tender.pdf signed.pdf --p12 cert.p12 --passphrase secret
+onex redact draft.pdf clean.pdf --detect aadhaar,pan,gstin,phone
+onex diff v1.pdf v2.pdf --redline changes.pdf
+onex render-verified bill.html verified.pdf --expect expectations.json
+onex einvoice bill.html einvoice.pdf --invoice-json invoice.json --irp-qr "$IRP_JWT"
 onex convert-legacy "Hkkjr" --encoding krutidev
 onex doctor --json
 onex serve --port 3000 --api-key "$ONEX_API_KEY"
@@ -307,8 +319,9 @@ onex version
 | `onex-pdf/unicode` | Script detection, grapheme segmentation, and emoji analysis |
 | `onex-pdf/fonts` | Font inspection, coverage reporting, and fallback resolution |
 | `onex-pdf/optimize` | Stream recompression, resource deduplication, and object-stream packing |
-| `onex-pdf/inspect` | PDF inspection, structural validation, `extractText()`, `extractTables()`, `extractInvoiceData()`, `isValidGstin()`, and `inspectScanQuality()` |
-| `onex-pdf/compliance` | `verifyPdfSignatures()`, `isSignedPdf()`, `validatePdfA()`, and `enforcePdfA()` |
+| `onex-pdf/inspect` | PDF inspection, structural validation, `extractText()`, `extractTables()`, `extractInvoiceData()`, `isValidGstin()`, `inspectScanQuality()`, `diffPdfs()`, and `buildRedlinePdf()` |
+| `onex-pdf/compliance` | `signPdf()`, `verifyPdfSignatures()`, `isSignedPdf()`, `validatePdfA()`, `enforcePdfA()`, `attachEInvoice()`, `buildCiiXml()`, `generateQrSvg()`, `parseIndiaIrpQr()`, `verifyIntegrity()` |
+| `onex-pdf/redact` | `redactPdf()` fail-closed PII and content-stream redaction engine |
 | `onex-pdf/merge` | `mergePdfs()`, `extractPages()`, `splitPdf()`, and `watermarkPdf()` |
 
 ---

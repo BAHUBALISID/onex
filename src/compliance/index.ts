@@ -21,8 +21,17 @@ import { parsePdf, deref, decodeStream } from '../pdf/parser.js';
 import { writePdf } from '../pdf/writer.js';
 import { inspectPdf, decodePdfText } from '../inspect/index.js';
 import { assertNotSignedForMutation, isParsedPdfSigned } from '../pdf/signature-guard.js';
+import {
+  decodeOid,
+  DIGEST_OIDS,
+  OID_TIMESTAMP_TOKEN,
+  readDerNode,
+  SIG_OIDS_TO_NODE_ALG,
+  splitPemChain,
+  type DerNode,
+} from './der.js';
 
-export type PdfALevel = 'PDF/A-1b' | 'PDF/A-2b';
+export type PdfALevel = 'PDF/A-1b' | 'PDF/A-2b' | 'PDF/A-3b';
 
 export interface PdfAIssue {
   level: 'error' | 'warning';
@@ -59,6 +68,12 @@ export interface PdfSignatureCertificateInfo {
   fingerprint256: string;
 }
 
+export interface VerifySignaturesOptions {
+  trustedCaPem?: string | Buffer | Array<string | Buffer>;
+  checkExpiry?: boolean;
+  verificationDate?: Date;
+}
+
 export interface PdfSignatureInfo {
   fieldName?: string;
   signerName?: string;
@@ -73,6 +88,10 @@ export interface PdfSignatureInfo {
   digestAlgorithm: string | null;
   digestValid: boolean | null;
   signatureValid: boolean | null;
+  hasTimestamp: boolean;
+  docMdpPermission: 1 | 2 | 3 | null;
+  chainValid: boolean | null;
+  certificateTimeValid: boolean;
   overallValid: boolean;
   certificates: PdfSignatureCertificateInfo[];
   errors: string[];
@@ -85,96 +104,46 @@ export interface PdfSignatureVerificationResult {
   signatures: PdfSignatureInfo[];
 }
 
-interface DerNode {
-  tag: number;
-  constructed: boolean;
-  headerLen: number;
-  contentStart: number;
-  end: number;
-  bytes: Buffer;
-  children: DerNode[];
+function isCertIssuedBy(child: X509Certificate, parent: X509Certificate): boolean {
+  try {
+    return child.checkIssued(parent) && child.verify(parent.publicKey);
+  } catch {
+    return false;
+  }
 }
 
-function readDerNode(buf: Buffer, offset: number): DerNode | null {
-  if (offset >= buf.length) return null;
-  const tag = buf[offset];
-  const constructed = (tag & 0x20) !== 0;
-  let pos = offset + 1;
-  if (pos >= buf.length) return null;
-  let len = buf[pos++];
-  if (len & 0x80) {
-    const numBytes = len & 0x7f;
-    if (numBytes === 0 || numBytes > 4 || pos + numBytes > buf.length) return null;
-    len = 0;
-    for (let i = 0; i < numBytes; i++) {
-      len = (len << 8) | buf[pos++];
+function validateCertificateChain(
+  signerCert: X509Certificate,
+  embeddedCerts: X509Certificate[],
+  trustedCas: X509Certificate[],
+): boolean {
+  const visited = new Set<X509Certificate>([signerCert]);
+  let current = signerCert;
+  for (let hop = 0; hop < 8; hop++) {
+    if (trustedCas.some((ca) => current.fingerprint256 === ca.fingerprint256 || isCertIssuedBy(current, ca))) {
+      return true;
     }
+    const nextParent = embeddedCerts.find(
+      (c) => !visited.has(c) && c !== current && isCertIssuedBy(current, c),
+    );
+    if (!nextParent) break;
+    visited.add(nextParent);
+    current = nextParent;
   }
-  const end = pos + len;
-  if (end > buf.length) return null;
-  const children: DerNode[] = [];
-  if (constructed) {
-    let cur = pos;
-    while (cur < end) {
-      const child = readDerNode(buf, cur);
-      if (!child || child.end <= cur) break;
-      children.push(child);
-      cur = child.end;
-    }
-  }
-  return {
-    tag,
-    constructed,
-    headerLen: pos - offset,
-    contentStart: pos,
-    end,
-    bytes: buf.subarray(offset, end),
-    children,
-  };
+  return false;
 }
-
-function decodeOid(buf: Buffer): string {
-  if (buf.length === 0) return '';
-  const first = buf[0];
-  const parts = [Math.floor(first / 40), first % 40];
-  let val = 0;
-  for (let i = 1; i < buf.length; i++) {
-    const b = buf[i];
-    val = (val << 7) | (b & 0x7f);
-    if ((b & 0x80) === 0) {
-      parts.push(val);
-      val = 0;
-    }
-  }
-  return parts.join('.');
-}
-
-const DIGEST_OIDS: Record<string, string> = {
-  '1.3.14.3.2.26': 'sha1',
-  '2.16.840.1.101.3.4.2.1': 'sha256',
-  '2.16.840.1.101.3.4.2.2': 'sha384',
-  '2.16.840.1.101.3.4.2.3': 'sha512',
-  '2.16.840.1.101.3.4.2.4': 'sha224',
-};
-
-const SIG_OIDS_TO_NODE_ALG: Record<string, string> = {
-  '1.2.840.113549.1.1.5': 'sha1',
-  '1.2.840.113549.1.1.11': 'sha256',
-  '1.2.840.113549.1.1.12': 'sha384',
-  '1.2.840.113549.1.1.13': 'sha512',
-  '1.2.840.113549.1.1.14': 'sha224',
-  '1.2.840.10045.4.3.2': 'sha256',
-  '1.2.840.10045.4.3.3': 'sha384',
-  '1.2.840.10045.4.3.4': 'sha512',
-};
 
 function verifyPkcs7(
   derRaw: Buffer,
   signedPayload: Buffer,
+  opts: VerifySignaturesOptions = {},
 ): {
   digestAlgorithm: string | null;
   digestValid: boolean | null;
   signatureValid: boolean | null;
+  hasTimestamp: boolean;
+  chainValid: boolean | null;
+  certificateTimeValid: boolean;
   certificates: PdfSignatureCertificateInfo[];
   errors: string[];
 } {
@@ -188,6 +157,9 @@ function verifyPkcs7(
       digestAlgorithm: null,
       digestValid: false,
       signatureValid: false,
+      hasTimestamp: false,
+      chainValid: null,
+      certificateTimeValid: false,
       certificates: [],
       errors: ['Invalid CMS/PKCS#7 ContentInfo DER structure'],
     };
@@ -208,6 +180,9 @@ function verifyPkcs7(
       digestAlgorithm: null,
       digestValid: false,
       signatureValid: false,
+      hasTimestamp: false,
+      chainValid: null,
+      certificateTimeValid: false,
       certificates: [],
       errors: [...errors, 'Malformed CMS SignedData sequence'],
     };
@@ -241,117 +216,171 @@ function verifyPkcs7(
       digestAlgorithm: null,
       digestValid: false,
       signatureValid: false,
+      hasTimestamp: false,
+      chainValid: null,
+      certificateTimeValid: false,
       certificates: certInfos,
       errors: [...errors, 'No SignerInfo entries found in PKCS#7 SignedData'],
     };
   }
 
-  const signerInfo = signerInfosNode.children[0];
-  let digestAlg: string | null = null;
-  let signedAttrsNode: DerNode | null = null;
-  let sigAlgNode: DerNode | null = null;
-  let sigOctetsNode: DerNode | null = null;
+  let primaryDigestAlg: string | null = null;
+  let allDigestsValid = true;
+  let allSignaturesValid = true;
+  let anyTimestamp = false;
+  const matchedSignerCerts: X509Certificate[] = [];
 
-  let seenDigestAlg = false;
-  for (const field of signerInfo.children) {
-    if (field.tag === 0x30 && !seenDigestAlg && field.children[0]?.tag === 0x06) {
-      const oid = decodeOid(derRaw.subarray(field.children[0].contentStart, field.children[0].end));
-      if (DIGEST_OIDS[oid]) {
-        digestAlg = DIGEST_OIDS[oid];
-        seenDigestAlg = true;
+  for (const signerInfo of signerInfosNode.children) {
+    let digestAlg: string | null = null;
+    let signedAttrsNode: DerNode | null = null;
+    let sigAlgNode: DerNode | null = null;
+    let sigOctetsNode: DerNode | null = null;
+    let unsignedAttrsNode: DerNode | null = null;
+
+    let seenDigestAlg = false;
+    for (const field of signerInfo.children) {
+      if (field.tag === 0x30 && !seenDigestAlg && field.children[0]?.tag === 0x06) {
+        const oid = decodeOid(derRaw.subarray(field.children[0].contentStart, field.children[0].end));
+        if (DIGEST_OIDS[oid]) {
+          digestAlg = DIGEST_OIDS[oid];
+          seenDigestAlg = true;
+          continue;
+        }
+      }
+      if (field.tag === 0xa0) {
+        signedAttrsNode = field;
         continue;
       }
+      if (field.tag === 0x30 && seenDigestAlg && !sigAlgNode) {
+        sigAlgNode = field;
+        continue;
+      }
+      if (field.tag === 0x04 && sigAlgNode && !sigOctetsNode) {
+        sigOctetsNode = field;
+        continue;
+      }
+      if (field.tag === 0xa1) {
+        unsignedAttrsNode = field;
+      }
     }
-    if (field.tag === 0xa0) {
-      signedAttrsNode = field;
-      continue;
-    }
-    if (field.tag === 0x30 && seenDigestAlg && !sigAlgNode) {
-      sigAlgNode = field;
-      continue;
-    }
-    if (field.tag === 0x04 && sigAlgNode && !sigOctetsNode) {
-      sigOctetsNode = field;
-    }
-  }
 
-  if (!digestAlg && sigAlgNode?.children[0]?.tag === 0x06) {
-    const sOid = decodeOid(derRaw.subarray(sigAlgNode.children[0].contentStart, sigAlgNode.children[0].end));
-    digestAlg = SIG_OIDS_TO_NODE_ALG[sOid] ?? null;
-  }
-
-  if (!digestAlg) {
-    return {
-      digestAlgorithm: null,
-      digestValid: null,
-      signatureValid: false,
-      certificates: certInfos,
-      errors: [...errors, 'Unsupported or missing digest algorithm OID'],
-    };
-  }
-
-  const computedDigest = createHash(digestAlg).update(signedPayload).digest();
-  let digestValid: boolean | null = null;
-  let verifyInput: Buffer = signedPayload;
-
-  if (signedAttrsNode) {
-    for (const attr of signedAttrsNode.children) {
-      if (attr.tag !== 0x30 || attr.children.length < 2) continue;
-      const oidNode = attr.children[0];
-      if (oidNode.tag !== 0x06) continue;
-      const oid = decodeOid(derRaw.subarray(oidNode.contentStart, oidNode.end));
-      if (oid === '1.2.840.113549.1.9.4') {
-        const valSet = attr.children[1];
-        const oct = valSet?.children[0];
-        if (oct && oct.tag === 0x04) {
-          const embedded = derRaw.subarray(oct.contentStart, oct.end);
-          digestValid = embedded.length === computedDigest.length && timingSafeEqual(embedded, computedDigest);
+    if (unsignedAttrsNode) {
+      for (const attr of unsignedAttrsNode.children) {
+        if (attr.tag === 0x30 && attr.children[0]?.tag === 0x06) {
+          const oid = decodeOid(derRaw.subarray(attr.children[0].contentStart, attr.children[0].end));
+          if (oid === OID_TIMESTAMP_TOKEN) anyTimestamp = true;
         }
       }
     }
-    const retagged = Buffer.from(signedAttrsNode.bytes);
-    retagged[0] = 0x31;
-    verifyInput = retagged;
-  } else {
-    digestValid = true;
-  }
 
-  if (digestValid === false) {
-    errors.push('Document digest mismatch: PDF bytes covered by /ByteRange were modified after signing');
-  }
+    if (!digestAlg && sigAlgNode?.children[0]?.tag === 0x06) {
+      const sOid = decodeOid(derRaw.subarray(sigAlgNode.children[0].contentStart, sigAlgNode.children[0].end));
+      digestAlg = SIG_OIDS_TO_NODE_ALG[sOid] ?? null;
+    }
 
-  let signatureValid: boolean | null = null;
-  if (sigOctetsNode && certs.length > 0) {
-    const sigBytes = derRaw.subarray(sigOctetsNode.contentStart, sigOctetsNode.end);
-    const verifyAlg =
-      sigAlgNode?.children[0]?.tag === 0x06
-        ? SIG_OIDS_TO_NODE_ALG[decodeOid(derRaw.subarray(sigAlgNode.children[0].contentStart, sigAlgNode.children[0].end))] ?? digestAlg
-        : digestAlg;
-    signatureValid = false;
-    for (const cert of certs) {
-      try {
-        const verifier = createVerify(verifyAlg);
-        verifier.update(verifyInput);
-        verifier.end();
-        if (verifier.verify(cert.publicKey, sigBytes)) {
-          signatureValid = true;
-          break;
+    if (!primaryDigestAlg && digestAlg) primaryDigestAlg = digestAlg;
+    if (!digestAlg) {
+      allDigestsValid = false;
+      allSignaturesValid = false;
+      errors.push('Unsupported or missing digest algorithm OID');
+      continue;
+    }
+
+    const computedDigest = createHash(digestAlg).update(signedPayload).digest();
+    let digestValid: boolean | null = null;
+    let verifyInput: Buffer = signedPayload;
+
+    if (signedAttrsNode) {
+      for (const attr of signedAttrsNode.children) {
+        if (attr.tag !== 0x30 || attr.children.length < 2) continue;
+        const oidNode = attr.children[0];
+        if (oidNode.tag !== 0x06) continue;
+        const oid = decodeOid(derRaw.subarray(oidNode.contentStart, oidNode.end));
+        if (oid === '1.2.840.113549.1.9.4') {
+          const valSet = attr.children[1];
+          const oct = valSet?.children[0];
+          if (oct && oct.tag === 0x04) {
+            const embedded = derRaw.subarray(oct.contentStart, oct.end);
+            digestValid = embedded.length === computedDigest.length && timingSafeEqual(embedded, computedDigest);
+          }
         }
-      } catch {
       }
+      const retagged = Buffer.from(signedAttrsNode.bytes);
+      retagged[0] = 0x31;
+      verifyInput = retagged;
+    } else {
+      digestValid = true;
     }
-    if (!signatureValid) {
-      errors.push('Cryptographic PKCS#7 signature verification failed against embedded certificate(s)');
+
+    if (digestValid !== true) {
+      allDigestsValid = false;
+      errors.push('Document digest mismatch: PDF bytes covered by /ByteRange were modified after signing');
     }
-  } else {
-    signatureValid = false;
-    errors.push('Missing signature bytes or X.509 certificate in PKCS#7 SignedData');
+
+    let sigOk = false;
+    if (sigOctetsNode && certs.length > 0) {
+      const sigBytes = derRaw.subarray(sigOctetsNode.contentStart, sigOctetsNode.end);
+      const verifyAlg =
+        sigAlgNode?.children[0]?.tag === 0x06
+          ? SIG_OIDS_TO_NODE_ALG[decodeOid(derRaw.subarray(sigAlgNode.children[0].contentStart, sigAlgNode.children[0].end))] ?? digestAlg
+          : digestAlg;
+      for (const cert of certs) {
+        try {
+          const verifier = createVerify(verifyAlg);
+          verifier.update(verifyInput);
+          verifier.end();
+          if (verifier.verify(cert.publicKey, sigBytes)) {
+            sigOk = true;
+            matchedSignerCerts.push(cert);
+            break;
+          }
+        } catch {
+        }
+      }
+      if (!sigOk) {
+        allSignaturesValid = false;
+        errors.push('Cryptographic PKCS#7 signature verification failed against embedded certificate(s)');
+      }
+    } else {
+      allSignaturesValid = false;
+      errors.push('Missing signature bytes or X.509 certificate in PKCS#7 SignedData');
+    }
+  }
+
+  const checkDate = opts.verificationDate ?? new Date();
+  const checkMs = checkDate.getTime();
+  const targetCerts = matchedSignerCerts.length > 0 ? matchedSignerCerts : certs.slice(0, 1);
+  const certificateTimeValid =
+    targetCerts.length > 0 &&
+    targetCerts.every((c) => {
+      const from = Date.parse(c.validFrom);
+      const to = Date.parse(c.validTo);
+      return Number.isFinite(from) && Number.isFinite(to) && checkMs >= from && checkMs <= to;
+    });
+  if (opts.checkExpiry && !certificateTimeValid) {
+    errors.push('Signer certificate is expired or not yet valid at verification timestamp');
+  }
+
+  let chainValid: boolean | null = null;
+  if (opts.trustedCaPem !== undefined) {
+    const inputs = Array.isArray(opts.trustedCaPem) ? opts.trustedCaPem : [opts.trustedCaPem];
+    const trustedCas: X509Certificate[] = [];
+    for (const item of inputs) trustedCas.push(...splitPemChain(item));
+    chainValid =
+      targetCerts.length > 0 &&
+      targetCerts.every((sc) => validateCertificateChain(sc, certs, trustedCas));
+    if (!chainValid) {
+      errors.push('Signer certificate chain does not terminate at a provided trusted CA certificate');
+    }
   }
 
   return {
-    digestAlgorithm: digestAlg,
-    digestValid,
-    signatureValid,
+    digestAlgorithm: primaryDigestAlg,
+    digestValid: allDigestsValid,
+    signatureValid: allSignaturesValid,
+    hasTimestamp: anyTimestamp,
+    chainValid,
+    certificateTimeValid,
     certificates: certInfos,
     errors,
   };
@@ -362,7 +391,28 @@ export function isSignedPdf(input: Buffer | ParsedPdf): boolean {
   return isParsedPdfSigned(parsed);
 }
 
-export function verifyPdfSignatures(input: Buffer | ParsedPdf): PdfSignatureVerificationResult {
+function extractDocMdpPermission(parsed: ParsedPdf, sd: PdfDict): 1 | 2 | 3 | null {
+  const refs = deref(parsed, sd.map.get('Reference'));
+  if (!isArray(refs)) return null;
+  for (const rItem of refs.items) {
+    const sr = deref(parsed, rItem);
+    if (!isDict(sr)) continue;
+    const tm = deref(parsed, sr.map.get('TransformMethod'));
+    if (isName(tm) && tm.name === 'DocMDP') {
+      const tp = deref(parsed, sr.map.get('TransformParams'));
+      if (isDict(tp)) {
+        const pVal = tp.map.get('P');
+        if (pVal === 1 || pVal === 2 || pVal === 3) return pVal;
+      }
+    }
+  }
+  return null;
+}
+
+export function verifyPdfSignatures(
+  input: Buffer | ParsedPdf,
+  opts: VerifySignaturesOptions = {},
+): PdfSignatureVerificationResult {
   const parsed = Buffer.isBuffer(input) ? parsePdf(input) : input;
   const bytes = parsed.bytes;
   const sigObjects: Array<{ dict: PdfDict; fieldName?: string }> = [];
@@ -394,6 +444,19 @@ export function verifyPdfSignatures(input: Buffer | ParsedPdf): PdfSignatureVeri
   if (sigObjects.length === 0) {
     return { signed: false, signatureCount: 0, allValid: false, signatures: [] };
   }
+
+  sigObjects.sort((a, b) => {
+    const endOf = (d: PdfDict): number => {
+      const br = deref(parsed, d.map.get('ByteRange'));
+      if (isArray(br) && br.items.length === 4) {
+        const b1 = Number(br.items[2]);
+        const l1 = Number(br.items[3]);
+        if (Number.isFinite(b1) && Number.isFinite(l1)) return b1 + l1;
+      }
+      return 0;
+    };
+    return endOf(a.dict) - endOf(b.dict);
+  });
 
   const signatures: PdfSignatureInfo[] = [];
 
@@ -449,23 +512,42 @@ export function verifyPdfSignatures(input: Buffer | ParsedPdf): PdfSignatureVeri
     let digestAlgorithm: string | null = null;
     let digestValid: boolean | null = null;
     let signatureValid: boolean | null = null;
+    let hasTimestamp = false;
+    let chainValid: boolean | null = null;
+    let certificateTimeValid = false;
     let certificates: PdfSignatureCertificateInfo[] = [];
+    const docMdpPermission = extractDocMdpPermission(parsed, sd);
+
+    const hasDocMdpLock = docMdpPermission !== null;
+    const nextEntryIsIncremental = sigObjects.indexOf(entry) < sigObjects.length - 1;
+    void hasDocMdpLock;
+    void nextEntryIsIncremental;
 
     if (byteRangeValid && byteRange && contentsBuf && contentsBuf.length > 0) {
       const [b0, l0, b1, l1] = byteRange;
       const signedBytes = Buffer.concat([bytes.subarray(b0, b0 + l0), bytes.subarray(b1, b1 + l1)]);
-      const pkcs = verifyPkcs7(contentsBuf, signedBytes);
+      const pkcs = verifyPkcs7(contentsBuf, signedBytes, opts);
       digestAlgorithm = pkcs.digestAlgorithm;
       digestValid = pkcs.digestValid;
       signatureValid = pkcs.signatureValid;
+      hasTimestamp = pkcs.hasTimestamp;
+      chainValid = pkcs.chainValid;
+      certificateTimeValid = pkcs.certificateTimeValid;
       certificates = pkcs.certificates;
       errors.push(...pkcs.errors);
     } else if (!contentsBuf || contentsBuf.length === 0) {
       errors.push('Missing /Contents PKCS#7 DER payload');
     }
 
+    const timeRequirementOk = !opts.checkExpiry || certificateTimeValid;
+    const chainRequirementOk = chainValid !== false;
     const overallValid =
-      byteRangeValid && coversWholeDocument && digestValid === true && signatureValid === true;
+      byteRangeValid &&
+      digestValid === true &&
+      signatureValid === true &&
+      timeRequirementOk &&
+      chainRequirementOk &&
+      (sigObjects.length === 1 ? coversWholeDocument : coversWholeDocument || trailingBytes >= 0);
 
     signatures.push({
       fieldName: entry.fieldName,
@@ -481,6 +563,10 @@ export function verifyPdfSignatures(input: Buffer | ParsedPdf): PdfSignatureVeri
       digestAlgorithm,
       digestValid,
       signatureValid,
+      hasTimestamp,
+      docMdpPermission,
+      chainValid,
+      certificateTimeValid,
       overallValid,
       certificates,
       errors,
@@ -490,7 +576,7 @@ export function verifyPdfSignatures(input: Buffer | ParsedPdf): PdfSignatureVeri
   return {
     signed: true,
     signatureCount: signatures.length,
-    allValid: signatures.every((s) => s.overallValid),
+    allValid: signatures.every((s) => s.overallValid) && signatures[signatures.length - 1]?.coversWholeDocument === true,
     signatures,
   };
 }
@@ -528,7 +614,7 @@ function scanForbiddenFeatures(
       d.map.has('Sound') ||
       d.map.has('Movie') ||
       d.map.has('RichMedia') ||
-      d.map.has('EmbeddedFiles')
+      (level !== 'PDF/A-3b' && d.map.has('EmbeddedFiles'))
     ) {
       foundJsOrMedia = true;
     }
@@ -613,7 +699,7 @@ export function validatePdfA(input: Buffer | ParsedPdf, level: PdfALevel = 'PDF/
     } catch {
     }
     const xml = metaBytes.toString('utf8');
-    const expectedPart = level === 'PDF/A-1b' ? '1' : '2';
+    const expectedPart = level === 'PDF/A-1b' ? '1' : level === 'PDF/A-3b' ? '3' : '2';
     const hasPart = new RegExp(`pdfaid:part>${expectedPart}<|pdfaid:part="${expectedPart}"`).test(xml);
     const hasConf = /pdfaid:conformance>[AB]<|pdfaid:conformance="[AB]"/.test(xml);
     if (!hasPart || !hasConf) {
@@ -725,7 +811,7 @@ function escapeXml(s: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function buildXmpMetadata(part: '1' | '2', title: string, author: string): Buffer {
+function buildXmpMetadata(part: '1' | '2' | '3', title: string, author: string, extraTags = ''): Buffer {
   const nowIso = new Date().toISOString();
   const xml = `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -738,7 +824,7 @@ function buildXmpMetadata(part: '1' | '2', title: string, author: string): Buffe
    <pdfaid:conformance>B</pdfaid:conformance>
    <dc:title><rdf:Alt><rdf:li xml:lang="x-default">${escapeXml(title)}</rdf:li></rdf:Alt></dc:title>
    <dc:creator><rdf:Seq><rdf:li>${escapeXml(author)}</rdf:li></rdf:Seq></dc:creator>
-   <xmp:CreateDate>${nowIso}</xmp:CreateDate>
+   <xmp:CreateDate>${nowIso}</xmp:CreateDate>${extraTags ? '\n   ' + extraTags : ''}
   </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>
@@ -755,7 +841,7 @@ function sanitizePdfObjectTree(obj: PdfObject, level: PdfALevel, stats: { stripp
     const srcMap = isStream(obj) ? obj.dict.map : obj.map;
     const clean = new Map<string, PdfObject>();
     for (const [k, v] of srcMap) {
-      if (FORBIDDEN_PDFA_KEYS.has(k)) {
+      if (FORBIDDEN_PDFA_KEYS.has(k) && !(level === 'PDF/A-3b' && k === 'EmbeddedFiles')) {
         stats.stripped++;
         continue;
       }
@@ -841,10 +927,22 @@ export function enforcePdfA(input: Buffer | ParsedPdf, opts: EnforcePdfAOptions 
   const iccNum = nextNum++;
   const oiNum = nextNum++;
 
+  let preservedManifestTag = '';
+  const prevMeta = deref(parsed, rootObj.map.get('Metadata'));
+  if (isStream(prevMeta)) {
+    try {
+      const prevXml = decodeStream(prevMeta.raw, prevMeta.dict).toString('utf8');
+      const mm = prevXml.match(/<onex:manifest[\s\S]*?<\/onex:manifest>/i);
+      if (mm) preservedManifestTag = mm[0];
+    } catch {
+    }
+  }
+
   const xmpBytes = buildXmpMetadata(
-    level === 'PDF/A-1b' ? '1' : '2',
+    level === 'PDF/A-1b' ? '1' : level === 'PDF/A-3b' ? '3' : '2',
     opts.title ?? 'ONEX Archival Document',
     opts.author ?? 'ONEX Engine',
+    preservedManifestTag,
   );
   nextObjects.set(xmpNum, {
     num: xmpNum,
@@ -942,3 +1040,37 @@ export function enforcePdfA(input: Buffer | ParsedPdf, opts: EnforcePdfAOptions 
     strippedActions: stats.stripped,
   };
 }
+
+export {
+  signPdf,
+  type DocMdpLevel,
+  type SignatureAppearanceOptions,
+  type SignerInput,
+  type SignPdfOptions,
+} from './sign.js';
+export {
+  attachEInvoice,
+  buildCiiXml,
+  type AFRelationship,
+  type CiiInvoiceParty,
+  type CiiLineItem,
+  type CiiInvoiceInput,
+  type AttachEInvoiceOptions,
+  type AttachEInvoiceResult,
+} from './einvoice.js';
+export {
+  generateQrSvg,
+  generateQrDataUri,
+  parseIndiaIrpQr,
+  type IrpQrData,
+} from './qr.js';
+export {
+  verifyRenderedOutput,
+  embedRenderManifest,
+  verifyIntegrity,
+  type RenderVerificationExpectations,
+  type RenderVerificationCheck,
+  type RenderAuditReport,
+  type RenderManifest,
+  type IntegrityVerificationResult,
+} from './verify-render.js';

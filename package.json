@@ -60,6 +60,11 @@
       "types": "./dist/types/compliance/index.d.ts",
       "import": "./dist/esm/compliance/index.js",
       "require": "./dist/cjs/compliance.cjs"
+    },
+    "./redact": {
+      "types": "./dist/types/redact/index.d.ts",
+      "import": "./dist/esm/redact/index.js",
+      "require": "./dist/cjs/redact.cjs"
     }
   },
   "files": [

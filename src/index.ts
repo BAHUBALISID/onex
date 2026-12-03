@@ -45,6 +45,8 @@ import {
   extractTables,
   extractInvoiceData,
   isValidGstin,
+  diffPdfs,
+  buildRedlinePdf,
   type PdfInspection,
   type ValidationResult,
   type ScanQualityReport,
@@ -53,6 +55,12 @@ import {
   type TableExtractionOptions,
   type ExtractedInvoiceItem,
   type ExtractedInvoiceData,
+  type DiffGranularity,
+  type DiffPdfOptions,
+  type PdfDiffChange,
+  type PdfResourceDiffItem,
+  type PdfPageTextDiff,
+  type PdfDiffResult,
 } from './inspect/index.js';
 import {
   analyzeText,
@@ -67,12 +75,47 @@ import {
   isSignedPdf,
   validatePdfA,
   verifyPdfSignatures,
+  signPdf,
+  attachEInvoice,
+  buildCiiXml,
+  generateQrSvg,
+  generateQrDataUri,
+  parseIndiaIrpQr,
+  verifyRenderedOutput,
+  embedRenderManifest,
+  verifyIntegrity,
   type PdfALevel,
   type PdfAValidationResult,
   type EnforcePdfAOptions,
   type EnforcePdfAResult,
   type PdfSignatureVerificationResult,
+  type VerifySignaturesOptions,
+  type DocMdpLevel,
+  type SignatureAppearanceOptions,
+  type SignerInput,
+  type SignPdfOptions,
+  type AFRelationship,
+  type CiiInvoiceParty,
+  type CiiLineItem,
+  type CiiInvoiceInput,
+  type AttachEInvoiceOptions,
+  type AttachEInvoiceResult,
+  type IrpQrData,
+  type RenderVerificationExpectations,
+  type RenderVerificationCheck,
+  type RenderAuditReport,
+  type RenderManifest,
+  type IntegrityVerificationResult,
 } from './compliance/index.js';
+import {
+  redactPdf,
+  type PiiCategory,
+  type RedactionRegion,
+  type RedactPdfOptions,
+  type RedactMatchRecord,
+  type RedactReport,
+  type RedactPdfResult,
+} from './redact/index.js';
 import {
   mergePdfs,
   extractPages,
@@ -476,6 +519,32 @@ export class ONEXDocument {
         author: this.metadata.author,
       });
       optimized = pdfa.bytes;
+      if (
+        maxBytes &&
+        Number.isFinite(maxBytes) &&
+        maxBytes > 0 &&
+        optimized.length > maxBytes &&
+        !this.usedLiveContext &&
+        (this.html !== null || this.url !== null)
+      ) {
+        const tightRaw = await this.engine.renderInternal(this, {
+          ...merged,
+          maxImageDpi: 72,
+          imageQuality: 0.34,
+          grayscaleImages: true,
+        });
+        const tightOpt = applyOpt(tightRaw, 'maximum', true);
+        const tightPdfA = enforcePdfA(tightOpt.bytes, {
+          level: merged.pdfA,
+          title: this.metadata.title,
+          author: this.metadata.author,
+        });
+        if (tightPdfA.bytes.length < optimized.length) {
+          bytes = tightRaw;
+          optimized = tightPdfA.bytes;
+          report = tightOpt.report;
+        }
+      }
     }
 
     this.rawBytes = bytes;
@@ -1278,6 +1347,139 @@ export class ONEXEngine {
     return results;
   }
 
+  async renderVerified(
+    data: Record<string, unknown>,
+    html: string,
+    opts: RenderOptions & {
+      expectations?: RenderVerificationExpectations;
+      hmacSecret?: string | Buffer;
+      language?: string;
+      metadata?: DocumentMetadata;
+    } = {},
+  ): Promise<{ bytes: Buffer; verification: RenderAuditReport; manifest: RenderManifest }> {
+    this.assertOpen();
+    const attemptRender = async (extraOpts: Partial<RenderOptions> = {}): Promise<Buffer> => {
+      const doc = await this.createDocument();
+      try {
+        if (opts.language) await doc.setLanguage(opts.language);
+        if (opts.metadata) await doc.setMetadata(opts.metadata);
+        await doc.setContent(html);
+        return await doc.toBuffer({ ...opts, ...extraOpts });
+      } finally {
+        await doc.close();
+      }
+    };
+
+    let bytes = await attemptRender();
+    let verification = verifyRenderedOutput(bytes, data, opts.expectations);
+    if (!verification.passed) {
+      bytes = await attemptRender({
+        fallbackFonts: true,
+        extraWaitMs: Math.max(opts.extraWaitMs ?? 0, 250),
+      });
+      verification = verifyRenderedOutput(bytes, data, opts.expectations);
+      if (!verification.passed) {
+        throw new SecurityError(
+          `Render self-audit failed: ${verification.failures.join('; ')}`,
+          'ONEX_RENDER_VERIFICATION_FAILED',
+        );
+      }
+    }
+
+    const { bytes: manifestedBytes, manifest } = embedRenderManifest(bytes, data, {
+      hmacSecret: opts.hmacSecret,
+    });
+    return { bytes: manifestedBytes, verification, manifest };
+  }
+
+  async renderEInvoice(
+    invoiceData: CiiInvoiceInput,
+    html: string,
+    opts: RenderOptions & {
+      cii?: { profile?: 'factur-x-minimum' | 'en16931'; filename?: string };
+      indiaQr?: {
+        irpPayload: string;
+        publicKeyPem?: string | Buffer;
+        verifySignature?: boolean;
+        sizePx?: number;
+      };
+      language?: string;
+      metadata?: DocumentMetadata;
+    } = {},
+  ): Promise<{
+    bytes: Buffer;
+    xml: string;
+    validation: PdfAValidationResult;
+    qrDecoded: IrpQrData | null;
+    roundTrip: RenderAuditReport;
+  }> {
+    this.assertOpen();
+    let qrDecoded: IrpQrData | null = null;
+    let finalHtml = html;
+
+    if (opts.indiaQr) {
+      qrDecoded = parseIndiaIrpQr(opts.indiaQr.irpPayload, {
+        publicKeyPem: opts.indiaQr.publicKeyPem,
+      });
+      if (opts.indiaQr.verifySignature && qrDecoded.signatureValid === false) {
+        throw new SecurityError(
+          'India IRP QR payload cryptographic signature verification failed',
+          'ONEX_IRP_QR_SIGNATURE_INVALID',
+        );
+      }
+      const qrSvg = generateQrSvg(opts.indiaQr.irpPayload, opts.indiaQr.sizePx ?? 130);
+      if (finalHtml.includes('{{ONEX_QR}}')) {
+        finalHtml = finalHtml.replace(/\{\{ONEX_QR\}\}/g, qrSvg);
+      } else if (!finalHtml.includes('data:image/svg+xml')) {
+        const badge = `<div style="margin-top:12px;">${qrSvg}</div>`;
+        finalHtml = /<\/body>/i.test(finalHtml)
+          ? finalHtml.replace(/<\/body>/i, `${badge}</body>`)
+          : `${finalHtml}${badge}`;
+      }
+    }
+
+    const xml = buildCiiXml(invoiceData, { profile: opts.cii?.profile ?? 'factur-x-minimum' });
+    const doc = await this.createDocument();
+    let renderedBytes: Buffer;
+    try {
+      if (opts.language) await doc.setLanguage(opts.language);
+      await doc.setMetadata({
+        title: opts.metadata?.title ?? `E-Invoice ${invoiceData.invoiceNumber}`,
+        author: opts.metadata?.author ?? invoiceData.seller.name,
+        ...opts.metadata,
+      });
+      await doc.setContent(finalHtml);
+      renderedBytes = await doc.toBuffer({ ...opts, pdfA: undefined });
+    } finally {
+      await doc.close();
+    }
+
+    const attached = attachEInvoice(renderedBytes, xml, {
+      filename: opts.cii?.filename ?? 'factur-x.xml',
+      relationship: 'Data',
+      enforcePdfA3: true,
+      title: opts.metadata?.title ?? `E-Invoice ${invoiceData.invoiceNumber}`,
+      author: opts.metadata?.author ?? invoiceData.seller.name,
+    });
+
+    const roundTrip = verifyRenderedOutput(attached.bytes, {}, {
+      invoiceNumber: invoiceData.invoiceNumber,
+      grandTotal: invoiceData.grandTotal,
+      gstins: [
+        ...(invoiceData.seller.gstinOrVat && isValidGstin(invoiceData.seller.gstinOrVat) ? [invoiceData.seller.gstinOrVat] : []),
+        ...(invoiceData.buyer.gstinOrVat && isValidGstin(invoiceData.buyer.gstinOrVat) ? [invoiceData.buyer.gstinOrVat] : []),
+      ],
+    });
+
+    return {
+      bytes: attached.bytes,
+      xml,
+      validation: attached.validation,
+      qrDecoded,
+      roundTrip,
+    };
+  }
+
   getVersion(): string {
     return VERSION;
   }
@@ -1814,6 +2016,8 @@ export {
   extractTables,
   extractInvoiceData,
   isValidGstin,
+  diffPdfs,
+  buildRedlinePdf,
 };
 export type {
   OptimizeReport,
@@ -1826,16 +2030,62 @@ export type {
   TableExtractionOptions,
   ExtractedInvoiceItem,
   ExtractedInvoiceData,
+  DiffGranularity,
+  DiffPdfOptions,
+  PdfDiffChange,
+  PdfResourceDiffItem,
+  PdfPageTextDiff,
+  PdfDiffResult,
 };
 export { analyzeText, krutiDevToUnicode, chanakyaToUnicode, normalizeLegacyIndicHtml };
 export type { TextDiagnostics, LegacyFontEncoding };
-export { verifyPdfSignatures, isSignedPdf, validatePdfA, enforcePdfA };
+export {
+  verifyPdfSignatures,
+  isSignedPdf,
+  validatePdfA,
+  enforcePdfA,
+  signPdf,
+  attachEInvoice,
+  buildCiiXml,
+  generateQrSvg,
+  generateQrDataUri,
+  parseIndiaIrpQr,
+  verifyRenderedOutput,
+  embedRenderManifest,
+  verifyIntegrity,
+};
 export type {
   PdfALevel,
   PdfAValidationResult,
   EnforcePdfAOptions,
   EnforcePdfAResult,
   PdfSignatureVerificationResult,
+  VerifySignaturesOptions,
+  DocMdpLevel,
+  SignatureAppearanceOptions,
+  SignerInput,
+  SignPdfOptions,
+  AFRelationship,
+  CiiInvoiceParty,
+  CiiLineItem,
+  CiiInvoiceInput,
+  AttachEInvoiceOptions,
+  AttachEInvoiceResult,
+  IrpQrData,
+  RenderVerificationExpectations,
+  RenderVerificationCheck,
+  RenderAuditReport,
+  RenderManifest,
+  IntegrityVerificationResult,
+};
+export { redactPdf };
+export type {
+  PiiCategory,
+  RedactionRegion,
+  RedactPdfOptions,
+  RedactMatchRecord,
+  RedactReport,
+  RedactPdfResult,
 };
 export { SecurityError };
 export type { SecurityOptions, ResolvedSecurity };

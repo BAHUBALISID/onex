@@ -33,6 +33,7 @@ const entries = {
   inspect: 'src/inspect/index.ts',
   optimize: 'src/optimize/index.ts',
   compliance: 'src/compliance/index.ts',
+  redact: 'src/redact/index.ts',
   puppeteer: 'src/puppeteer/index.ts',
   server: 'src/server/index.ts',
   mcp: 'src/mcp/index.ts',
