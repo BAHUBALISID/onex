@@ -1,6 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import type { ElementHandle as PlaywrightElementHandle, Request as PlaywrightRequest } from 'playwright-core';
+import type {
+  CDPSession,
+  ElementHandle as PlaywrightElementHandle,
+  Page as PlaywrightPage,
+  Request as PlaywrightRequest,
+} from 'playwright-core';
 import {
   ONEX,
   ONEXEngine,
@@ -10,6 +16,7 @@ import {
   type LaunchOptions,
   type RenderOptions,
 } from '../index.js';
+import { isSubresourceUrlPermittedAsync } from '../security.js';
 import {
   normalizeWaitUntil,
   type ClickOptions,
@@ -92,8 +99,69 @@ function parseLengthToPt(val: string | number | undefined, fallbackPt: number): 
   return parseFloat(m[1]) * UNIT_TO_PT[m[2] ?? 'px'];
 }
 
+function normalizeFnDeclaration(fn: (...args: never[]) => unknown): string {
+  const src = fn.toString().trim();
+  if (/^(?:async\s+)?function\b/.test(src)) return src;
+  if (/^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(src)) return src;
+  if (src.startsWith('async ')) return `async function ${src.slice(6)}`;
+  return `function ${src}`;
+}
+
+function encodeCdpArg(val: unknown): { value?: unknown; unserializableValue?: string } {
+  if (val === undefined) return { unserializableValue: 'undefined' };
+  if (typeof val === 'number') {
+    if (Number.isNaN(val)) return { unserializableValue: 'NaN' };
+    if (Object.is(val, -0)) return { unserializableValue: '-0' };
+    if (val === Infinity) return { unserializableValue: 'Infinity' };
+    if (val === -Infinity) return { unserializableValue: '-Infinity' };
+  }
+  if (typeof val === 'bigint') return { unserializableValue: `${val}n` };
+  return { value: val };
+}
+
+async function withCdpContext<T>(
+  rawPage: PlaywrightPage,
+  runner: (cdp: CDPSession, globalObjId: string) => Promise<T>,
+): Promise<T> {
+  const cdp = await rawPage.context().newCDPSession(rawPage);
+  try {
+    const g = await cdp.send('Runtime.evaluate', { expression: 'globalThis' });
+    const objId = g.result.objectId;
+    if (!objId) throw new Error('Failed to acquire page execution context');
+    return await runner(cdp, objId);
+  } finally {
+    await cdp.detach().catch(() => undefined);
+  }
+}
+
+async function invokeCdpCall<T>(
+  cdp: CDPSession,
+  contextObjId: string,
+  fn: (...args: never[]) => unknown,
+  args: Array<{ objectId?: string; value?: unknown; unserializableValue?: string }>,
+): Promise<T> {
+  const res = await cdp.send('Runtime.callFunctionOn', {
+    objectId: contextObjId,
+    functionDeclaration: normalizeFnDeclaration(fn),
+    arguments: args,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (res.exceptionDetails) {
+    const msg =
+      res.exceptionDetails.exception?.description ??
+      res.exceptionDetails.text ??
+      'Remote evaluation failed';
+    throw new Error(msg);
+  }
+  return res.result.value as T;
+}
+
 export class PuppeteerElementHandle {
-  constructor(private readonly handle: PlaywrightElementHandle<Element>) {}
+  constructor(
+    private readonly handle: PlaywrightElementHandle<Element>,
+    private readonly page?: PlaywrightPage,
+  ) {}
 
   async click(opts: ClickOptions = {}): Promise<void> {
     await this.handle.click({ button: opts.button, clickCount: opts.clickCount, delay: opts.delay, timeout: opts.timeout });
@@ -121,16 +189,40 @@ export class PuppeteerElementHandle {
   }
 
   async evaluate<T = unknown>(fn: (el: Element, ...args: unknown[]) => T | Promise<T>, ...args: unknown[]): Promise<T> {
-    if (args.length <= 1) {
+    if (args.length <= 1 || !this.page) {
       return this.handle.evaluate<T, unknown>(fn as (el: Element, arg: unknown) => T | Promise<T>, args[0]);
     }
-    return this.handle.evaluate<T, { code: string; args: unknown[] }>(
-      (el, payload) => {
-        const compiled = new Function('el', '...args', `return (${payload.code})(el, ...args);`);
-        return compiled(el, ...payload.args);
-      },
-      { code: fn.toString(), args },
-    );
+    const key = randomUUID();
+    await this.handle.evaluate((el, k) => {
+      const sym = Symbol.for('onex.handleBox');
+      const g = globalThis as Record<symbol, Record<string, Element> | undefined>;
+      const box = (g[sym] ??= Object.create(null) as Record<string, Element>);
+      box[k as string] = el;
+    }, key);
+    try {
+      return await withCdpContext(this.page, async (cdp, globalObjId) => {
+        const lookupRes = await cdp.send('Runtime.callFunctionOn', {
+          objectId: globalObjId,
+          functionDeclaration: 'function(k){ const b = globalThis[Symbol.for("onex.handleBox")]; return b ? b[k] : null; }',
+          arguments: [{ value: key }],
+          returnByValue: false,
+        });
+        if (!lookupRes.result.objectId) {
+          throw new Error('Element handle could not be resolved for evaluation');
+        }
+        return invokeCdpCall<T>(cdp, globalObjId, fn as (...a: never[]) => unknown, [
+          { objectId: lookupRes.result.objectId },
+          ...args.map(encodeCdpArg),
+        ]);
+      });
+    } finally {
+      await this.page
+        .evaluate((k) => {
+          const box = (globalThis as Record<symbol, Record<string, Element> | undefined>)[Symbol.for('onex.handleBox')];
+          if (box) delete box[k as string];
+        }, key)
+        .catch(() => undefined);
+    }
   }
 
   async dispose(): Promise<void> {
@@ -199,11 +291,18 @@ export class PuppeteerPage {
     await rawPage.unroute('**/*').catch(() => undefined);
     if (!enabled) return;
 
+    const security = this.doc.getSecurity();
     await rawPage.route('**/*', async (route) => {
       const req: PlaywrightRequest = route.request();
+      const permitted = await isSubresourceUrlPermittedAsync(req.url(), security);
+      if (!permitted) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+
       const reqListeners = this.listeners.get('request');
       if (!reqListeners || reqListeners.size === 0 || !this.interceptionEnabled) {
-        await route.continue();
+        await route.fallback();
         return;
       }
 
@@ -216,7 +315,11 @@ export class PuppeteerPage {
         continue: async (overrides) => {
           if (handled) return;
           handled = true;
-          await route.continue(overrides);
+          if (overrides?.url && !(await isSubresourceUrlPermittedAsync(overrides.url, security))) {
+            await route.abort('blockedbyclient');
+            return;
+          }
+          await route.fallback(overrides);
         },
         abort: async (errorCode) => {
           if (handled) return;
@@ -240,7 +343,7 @@ export class PuppeteerPage {
         if (handled) break;
       }
       if (!handled) {
-        await route.continue();
+        await route.fallback();
       }
     });
   }
@@ -296,13 +399,13 @@ export class PuppeteerPage {
   async $(selector: string): Promise<PuppeteerElementHandle | null> {
     const rawPage = await this.doc.getRawPage();
     const h = await rawPage.$(selector);
-    return h ? new PuppeteerElementHandle(h as PlaywrightElementHandle<Element>) : null;
+    return h ? new PuppeteerElementHandle(h as PlaywrightElementHandle<Element>, rawPage) : null;
   }
 
   async $$(selector: string): Promise<PuppeteerElementHandle[]> {
     const rawPage = await this.doc.getRawPage();
     const hs = await rawPage.$$(selector);
-    return hs.map((h) => new PuppeteerElementHandle(h as PlaywrightElementHandle<Element>));
+    return hs.map((h) => new PuppeteerElementHandle(h as PlaywrightElementHandle<Element>, rawPage));
   }
 
   async click(selector: string, opts: ClickOptions = {}): Promise<void> {
@@ -336,13 +439,9 @@ export class PuppeteerPage {
     if (typeof fn === 'string' || args.length <= 1) {
       return this.doc.evaluate<T>(fn as string | ((arg: unknown) => T | Promise<T>), args[0]);
     }
-    return this.doc.evaluate<T>(
-      (payload) => {
-        const p = payload as { code: string; args: unknown[] };
-        const compiled = new Function('...args', `return (${p.code})(...args);`);
-        return compiled(...p.args);
-      },
-      { code: fn.toString(), args },
+    const rawPage = await this.doc.getRawPage();
+    return withCdpContext(rawPage, (cdp, globalObjId) =>
+      invokeCdpCall<T>(cdp, globalObjId, fn as (...a: never[]) => unknown, args.map(encodeCdpArg)),
     );
   }
 
@@ -354,15 +453,22 @@ export class PuppeteerPage {
     if (typeof fn === 'string' || args.length <= 1) {
       return this.doc.evalOnSelector<T>(selector, fn as string | ((el: Element, arg: unknown) => T), args[0]);
     }
-    return this.doc.evalOnSelector<T>(
-      selector,
-      (el, payload) => {
-        const p = payload as { code: string; args: unknown[] };
-        const compiled = new Function('el', '...args', `return (${p.code})(el, ...args);`);
-        return compiled(el, ...p.args);
-      },
-      { code: fn.toString(), args },
-    );
+    const rawPage = await this.doc.getRawPage();
+    return withCdpContext(rawPage, async (cdp, globalObjId) => {
+      const elRes = await cdp.send('Runtime.callFunctionOn', {
+        objectId: globalObjId,
+        functionDeclaration: 'function(sel){ return document.querySelector(sel); }',
+        arguments: [{ value: selector }],
+        returnByValue: false,
+      });
+      if (elRes.result.subtype === 'null' || elRes.result.type === 'undefined' || !elRes.result.objectId) {
+        throw new Error(`Error: failed to find element matching selector "${selector}"`);
+      }
+      return invokeCdpCall<T>(cdp, globalObjId, fn as (...a: never[]) => unknown, [
+        { objectId: elRes.result.objectId },
+        ...args.map(encodeCdpArg),
+      ]);
+    });
   }
 
   async $$eval<T = unknown>(
@@ -373,15 +479,22 @@ export class PuppeteerPage {
     if (typeof fn === 'string' || args.length <= 1) {
       return this.doc.evalOnSelectorAll<T>(selector, fn as string | ((els: Element[], arg: unknown) => T), args[0]);
     }
-    return this.doc.evalOnSelectorAll<T>(
-      selector,
-      (els, payload) => {
-        const p = payload as { code: string; args: unknown[] };
-        const compiled = new Function('els', '...args', `return (${p.code})(els, ...args);`);
-        return compiled(els, ...p.args);
-      },
-      { code: fn.toString(), args },
-    );
+    const rawPage = await this.doc.getRawPage();
+    return withCdpContext(rawPage, async (cdp, globalObjId) => {
+      const elsRes = await cdp.send('Runtime.callFunctionOn', {
+        objectId: globalObjId,
+        functionDeclaration: 'function(sel){ return Array.from(document.querySelectorAll(sel)); }',
+        arguments: [{ value: selector }],
+        returnByValue: false,
+      });
+      if (!elsRes.result.objectId) {
+        throw new Error(`Failed to resolve elements for selector "${selector}"`);
+      }
+      return invokeCdpCall<T>(cdp, globalObjId, fn as (...a: never[]) => unknown, [
+        { objectId: elsRes.result.objectId },
+        ...args.map(encodeCdpArg),
+      ]);
+    });
   }
 
   async waitForSelector(selector: string, opts: { visible?: boolean; hidden?: boolean; timeout?: number } = {}): Promise<void> {
@@ -391,14 +504,36 @@ export class PuppeteerPage {
 
   async waitForFunction(
     fn: string | ((...args: unknown[]) => boolean | Promise<boolean>),
-    opts: WaitForFunctionOptions = {},
+    opts: Omit<WaitForFunctionOptions, 'polling'> & { polling?: 'raf' | 'mutation' | number } = {},
     ...args: unknown[]
   ): Promise<void> {
-    await this.doc.waitForFunction(
-      fn as string | ((arg: unknown) => boolean | Promise<boolean>),
-      { timeout: this.defaultTimeoutMs, ...opts },
-      args[0],
-    );
+    if (typeof fn === 'string' || args.length <= 1) {
+      const normalizedPolling: WaitForFunctionOptions['polling'] =
+        opts.polling === 'mutation' ? 25 : opts.polling;
+      await this.doc.waitForFunction(
+        fn as string | ((arg: unknown) => boolean | Promise<boolean>),
+        { timeout: this.defaultTimeoutMs, ...opts, polling: normalizedPolling },
+        args[0],
+      );
+      return;
+    }
+    const timeout = opts.timeout ?? this.defaultTimeoutMs ?? 30_000;
+    const pollMs =
+      typeof opts.polling === 'number' && opts.polling > 0
+        ? opts.polling
+        : opts.polling === 'mutation'
+          ? 25
+          : 16;
+    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
+    for (;;) {
+      const matched = await this.evaluate<boolean>(fn, ...args);
+      if (matched) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`waitForFunction timed out after ${timeout}ms`);
+      }
+      await this.waitForTimeout(Math.min(pollMs, remaining));
+    }
   }
 
   async waitForTimeout(ms: number): Promise<void> {
@@ -480,9 +615,25 @@ export class PuppeteerPage {
 
   async deleteCookie(...cookies: { name: string; url?: string; domain?: string; path?: string }[]): Promise<void> {
     const existing = await this.doc.cookies();
-    const removeNames = new Set(cookies.map((c) => c.name));
     await this.doc.clearCookies();
-    const keep = existing.filter((c) => !removeNames.has(c.name));
+    const shouldRemove = (c: (typeof existing)[number]): boolean =>
+      cookies.some((target) => {
+        if (target.name !== c.name) return false;
+        if (target.url) {
+          try {
+            const u = new URL(target.url);
+            if (c.domain && c.domain.replace(/^\./, '') !== u.hostname.replace(/^\./, '') && !u.hostname.endsWith(c.domain)) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
+        if (target.domain && c.domain !== target.domain) return false;
+        if (target.path && c.path !== target.path) return false;
+        return true;
+      });
+    const keep = existing.filter((c) => !shouldRemove(c));
     if (keep.length > 0) {
       await this.doc.setCookies(
         keep.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path })),

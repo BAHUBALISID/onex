@@ -220,6 +220,9 @@ async function executeTool(name: string, args: Record<string, unknown>, ctx: Mcp
       if (!Array.isArray(args.inputPaths) || args.inputPaths.length === 0) {
         throw new Error('Provide non-empty "inputPaths" array');
       }
+      if (args.inputPaths.length > 100) {
+        throw new Error('Too many PDFs in one merge request (max 100)');
+      }
       const inputs = await Promise.all(
         args.inputPaths.map((p) => readFile(checkFilePath(String(p), ctx.security, process.cwd()))),
       );
@@ -238,6 +241,9 @@ async function executeTool(name: string, args: Record<string, unknown>, ctx: Mcp
     case 'onex_split_pdf': {
       const buf = await readConfinedInput(args, ctx.security, 'inputPath');
       if (typeof args.chunkSize === 'number') {
+        if (!Number.isInteger(args.chunkSize) || args.chunkSize < 1 || args.chunkSize > 1000) {
+          throw new Error('"chunkSize" must be an integer between 1 and 1000');
+        }
         const chunks = splitPdf(buf, { chunkSize: args.chunkSize });
         if (typeof args.outputDir === 'string' && args.outputDir.trim()) {
           const outDirAbs = checkFilePath(args.outputDir, ctx.security, process.cwd());

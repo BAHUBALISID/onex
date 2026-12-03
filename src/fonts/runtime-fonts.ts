@@ -27,6 +27,20 @@ export const BUNDLED_FONTS: BundledFont[] = [
   },
   {
     file: 'NotoSans-Regular.ttf',
+    family: 'ONEX Rupee',
+    weight: 400,
+    style: 'normal',
+    unicodeRange: 'U+20B9',
+  },
+  {
+    file: 'NotoSans-Bold.ttf',
+    family: 'ONEX Rupee',
+    weight: 700,
+    style: 'normal',
+    unicodeRange: 'U+20B9',
+  },
+  {
+    file: 'NotoSans-Regular.ttf',
     family: 'Noto Sans',
     weight: 400,
     style: 'normal',
@@ -113,7 +127,7 @@ export function buildFontInjectionCss(
 
 export function buildFallbackStackScript(): string {
   return `(function () {
-  var DEVA = "'Noto Sans Devanagari'", LATIN = "'Noto Sans'";
+  var DEVA = "'Noto Sans Devanagari'", RUPEE = "'ONEX Rupee'", LATIN = "'Noto Sans'";
   var GENERIC = {
     'sans-serif': true, 'serif': true, 'monospace': true, 'system-ui': true,
     '-apple-system': true, 'blinkmacsystemfont': true, 'segoe ui': true,
@@ -124,23 +138,26 @@ export function buildFallbackStackScript(): string {
     var parts = stack ? stack.split(',') : [];
     var out = [];
     var inserted = false;
+    var hasLatin = false;
     for (var i = 0; i < parts.length; i++) {
       var raw = parts[i].trim();
       if (!raw) continue;
       var unquoted = raw.replace(/^['"]|['"]$/g, '').toLowerCase();
+      if (unquoted === 'noto sans') hasLatin = true;
       if (!inserted && GENERIC[unquoted]) {
-        out.push(DEVA, LATIN);
+        out.push(DEVA, RUPEE);
         inserted = true;
       }
       out.push(raw);
     }
-    if (!inserted) out.push(DEVA, LATIN);
+    if (!inserted) out.push(DEVA, RUPEE);
+    if (!hasLatin) out.push(LATIN);
     return out.join(', ');
   }
   function apply(node) {
     var cs = getComputedStyle(node);
     var stack = cs.fontFamily || '';
-    if (stack.indexOf('Noto Sans Devanagari') !== -1) return;
+    if (stack.indexOf('ONEX Rupee') !== -1) return;
     node.style.fontFamily = insertFallbacks(stack);
   }
   function applyTree(root) {

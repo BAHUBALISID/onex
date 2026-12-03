@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { inflateSync } from 'node:zlib';
@@ -40,7 +40,9 @@ import { handleMcpRequest } from '../src/mcp/index.js';
 import {
   DEFAULT_SECURITY,
   SecurityError,
+  checkFilePath,
   checkUrlAsync,
+  isPrivateHost,
   isSubresourceUrlPermittedAsync,
   resolveSecurity,
   resolvesToPrivateIp,
@@ -140,7 +142,7 @@ describe('v1.3.1 bug fixes and security hardening', () => {
     }
   });
 
-  it('finds nested Puppeteer cache binaries in findChromium', async () => {
+  it('finds nested Puppeteer cache binaries in findChromium sorted latest-first', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'onex-pup-cache-'));
     const saved = {
       ONEX_CHROME_PATH: process.env.ONEX_CHROME_PATH,
@@ -150,10 +152,18 @@ describe('v1.3.1 bug fixes and security hardening', () => {
     };
 
     try {
-      const binDir = join(tmp, 'chrome', 'linux-131.0.6778.204', 'chrome-linux64');
-      mkdirSync(binDir, { recursive: true });
-      const fakeBin = join(binDir, 'chrome');
+      const oldDir = join(tmp, 'chrome', 'linux-99.0.4844.51', 'chrome-linux64');
+      const midDir = join(tmp, 'chrome', 'linux-120.0.6099.109', 'chrome-linux64');
+      const newDir = join(tmp, 'chrome', 'linux-131.0.6778.204', 'chrome-linux64');
+      const shellDir = join(tmp, 'chrome-headless-shell', 'linux-140.0.0.0', 'chrome-headless-shell-linux64');
+      for (const d of [oldDir, midDir, newDir, shellDir]) {
+        mkdirSync(d, { recursive: true });
+      }
+      writeFileSync(join(oldDir, 'chrome'), '');
+      writeFileSync(join(midDir, 'chrome'), '');
+      const fakeBin = join(newDir, 'chrome');
       writeFileSync(fakeBin, '');
+      writeFileSync(join(shellDir, 'chrome-headless-shell'), '');
 
       delete process.env.ONEX_CHROME_PATH;
       delete process.env.PUPPETEER_EXECUTABLE_PATH;
@@ -171,7 +181,7 @@ describe('v1.3.1 bug fixes and security hardening', () => {
     }
   });
 
-  it('supports Puppeteer networkidle0/2, element handles, multi-arg evaluate, and interception', async () => {
+  it('supports Puppeteer networkidle0/2, element handles, multi-arg evaluate/waitForFunction, and interception', async () => {
     await withHttpServer(
       (req, res) => {
         if (req.url === '/blocked.js') {
@@ -186,7 +196,7 @@ describe('v1.3.1 bug fixes and security hardening', () => {
           <script src="/blocked.js"></script>
         </body></html>`);
       },
-      async (baseUrl, port) => {
+      async (_baseUrl, port) => {
         const browser = await puppeteer.launch({
           security: {
             blockPrivateNetwork: false,
@@ -211,17 +221,37 @@ describe('v1.3.1 bug fixes and security hardening', () => {
           const btn = await page.$('#btn');
           expect(btn).not.toBeNull();
           await btn!.click();
+          const btnWrapped = await btn!.evaluate((el, p, s) => `${p}${el.textContent}${s}`, '[', ']');
+          expect(btnWrapped).toBe('[Apply]');
           const allNodes = await page.$$('h1, button');
           expect(allNodes).toHaveLength(2);
 
+          await page.waitForFunction(
+            (expectedA: number, expectedB: number) => (window as unknown as { clicked?: number }).clicked === expectedA - expectedB,
+            { timeout: 2000 },
+            3,
+            2,
+          );
+
           const sum = await page.evaluate((a: number, b: number) => a + b, 40, 2);
           expect(sum).toBe(42);
-          const headingText = await page.$eval('#title', (el, suffix) => `${el.textContent}${suffix}`, '!');
-          expect(headingText).toBe('Bill ₹500!');
+          const headingText = await page.$eval('#title', (el, p, s) => `${p}${el.textContent}${s}`, '>>', '!');
+          expect(headingText).toBe('>>Bill ₹500!');
+          const allSummary = await page.$$eval('h1, button', (els, sep, end) => els.map((e) => e.id).join(String(sep)) + end, '+', '#');
+          expect(allSummary).toBe('title+btn#');
           const wasClicked = await page.evaluate(() => (window as unknown as { clicked?: number; wasBlocked?: boolean }).clicked);
           const wasBlocked = await page.evaluate(() => (window as unknown as { wasBlocked?: boolean }).wasBlocked);
           expect(wasClicked).toBe(1);
           expect(wasBlocked).toBeUndefined();
+
+          await page.setCookie(
+            { name: 'sid', value: 'A', url: 'https://a.example.test/' },
+            { name: 'sid', value: 'B', url: 'https://b.example.test/' },
+          );
+          await page.deleteCookie({ name: 'sid', domain: 'a.example.test' });
+          const remaining = await page.cookies();
+          expect(remaining.some((c) => c.domain === 'b.example.test' && c.value === 'B')).toBe(true);
+          expect(remaining.some((c) => c.domain === 'a.example.test')).toBe(false);
 
           const pdf = await page.pdf({ format: 'A4', printBackground: true });
           expect(validatePdf(pdf).valid).toBe(true);
@@ -233,23 +263,78 @@ describe('v1.3.1 bug fixes and security hardening', () => {
     );
   }, 30000);
 
-  it('handles standalone Rupee (₹) fallback without Devanagari and loads bold fonts', async () => {
+  it('evaluates multi-arg Puppeteer calls under strict CSP without invoking window.Function', async () => {
+    await withHttpServer(
+      (_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': "default-src 'none'; script-src 'self'; require-trusted-types-for 'script';",
+        });
+        res.end('<!doctype html><html><body><h1 id="csp">CSP Safe</h1><span class="item">A</span><span class="item">B</span></body></html>');
+      },
+      async (_baseUrl, port) => {
+        const browser = await puppeteer.launch({
+          security: {
+            blockPrivateNetwork: false,
+            allowedHosts: ['127.0.0.1'],
+          },
+        });
+        try {
+          const page = await browser.newPage();
+          await page.goto(`http://127.0.0.1:${port}/`);
+          await page.evaluate(() => {
+            (window as unknown as { Function: unknown }).Function = () => {
+              throw new Error('window.Function must not be invoked');
+            };
+            (window as unknown as { readyAt?: number }).readyAt = 77;
+          });
+          expect(await page.evaluate((a: number, b: number, c: number) => a + b + c, 10, 20, 12)).toBe(42);
+          expect(await page.$eval('#csp', (el, prefix, num) => `${prefix}:${el.textContent}:${num}`, 'OK', 5)).toBe('OK:CSP Safe:5');
+          expect(await page.$$eval('.item', (els, sep, tag) => `${els.map((e) => e.textContent).join(String(sep))}:${tag}`, '|', 2)).toBe('A|B:2');
+          const elHandle = await page.$('#csp');
+          expect(await elHandle!.evaluate((el, x, y) => `${el.tagName}:${x}:${y}`, 1, 2)).toBe('H1:1:2');
+          await page.waitForFunction(
+            (target: number, offset: number) => (window as unknown as { readyAt?: number }).readyAt === target + offset,
+            { timeout: 2000 },
+            70,
+            7,
+          );
+        } finally {
+          await browser.close();
+        }
+      },
+    );
+  }, 30000);
+
+  it('scopes ONEX Rupee to U+20B9 without overriding page Latin fonts and loads bold fonts', async () => {
     expect(needsDevanagariFallback('<p>Total: ₹1,250.00</p>')).toBe(true);
     const css = buildFontInjectionCss([], { devanagariFallback: true });
-    expect(css).toContain('Noto Sans');
+    expect(css).toContain('font-family: "ONEX Rupee"');
+    expect(css).toContain('unicode-range: U+20B9;');
+    expect(css).toContain('font-weight: 700');
     const stackScript = buildFallbackStackScript();
     expect(stackScript).toContain("'Noto Sans Devanagari'");
-    expect(stackScript).toContain("'liberation sans'");
+    expect(stackScript).toContain("'ONEX Rupee'");
+    expect(stackScript).toContain("out.push(DEVA, RUPEE)");
+    expect(stackScript).toContain("if (!hasLatin) out.push(LATIN)");
 
     const engine = await ONEX.launch();
     try {
       const doc = await engine.createDocument();
-      await doc.setContent('<p style="font-family: Arial, sans-serif;">Price: <strong>₹999</strong></p>');
+      await doc.setContentLive('<p id="bill" style="font-family: Georgia, serif;">Price: <strong>₹999</strong></p>');
       const pdf = await doc.toBuffer({ format: 'A4', optimize: 'balanced' });
+      const computedStack = await doc.evalOnSelector<string>('#bill', (el) => getComputedStyle(el).fontFamily);
+      const idxGeorgia = computedStack.toLowerCase().indexOf('georgia');
+      const idxRupee = computedStack.indexOf('ONEX Rupee');
+      const idxNotoLatin = computedStack.lastIndexOf('Noto Sans');
+      expect(idxGeorgia).toBeGreaterThanOrEqual(0);
+      expect(idxRupee).toBeGreaterThan(idxGeorgia);
+      expect(idxNotoLatin).toBeGreaterThan(idxRupee);
+
       expect(validatePdf(pdf).valid).toBe(true);
       const txt = extractText(pdf).join(' ');
       expect(txt).toContain('Price:');
-      expect(txt).toContain('₹999');
+      expect(txt.replace(/\s+/g, '')).toContain('₹999');
     } finally {
       await engine.close();
     }
@@ -408,4 +493,93 @@ describe('v1.3.1 bug fixes and security hardening', () => {
     expect(pkg.description).not.toContain('â');
     expect(pkg.contributors?.some((c) => c.name.includes('@c0d3d3m0n'))).toBe(true);
   });
+
+  it('hardens IPv6/trailing-dot SSRF, symlink traversal, HTTP 302 redirect SSRF, and lang escaping', async () => {
+    expect(isPrivateHost('localhost.')).toBe(true);
+    expect(isPrivateHost('metadata.google.internal.')).toBe(true);
+    expect(isPrivateHost('feb0::1')).toBe(true);
+    expect(isPrivateHost('fe80::1%eth0')).toBe(true);
+    expect(isPrivateHost('::127.0.0.1')).toBe(true);
+    expect(isPrivateHost('64:ff9b::127.0.0.1')).toBe(true);
+    expect(isPrivateHost('2002:7f00:0001::')).toBe(true);
+    expect(isPrivateHost('0:0:0:0:0:ffff:7f00:1')).toBe(true);
+    expect(isPrivateHost('93.184.216.34')).toBe(false);
+
+    const rootTmp = mkdtempSync(join(tmpdir(), 'onex-sym-root-'));
+    const outsideTmp = mkdtempSync(join(tmpdir(), 'onex-sym-out-'));
+    try {
+      const secretFile = join(outsideTmp, 'secret.txt');
+      writeFileSync(secretFile, 'TOP_SECRET');
+      const linkDir = join(rootTmp, 'escape-link');
+      symlinkSync(outsideTmp, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      const sec = resolveSecurity({ allowFileAccess: true, fileAccessRoot: rootTmp });
+      expect(() => checkFilePath(join(linkDir, 'secret.txt'), sec)).toThrow(SecurityError);
+      expect(() => checkFilePath(join(linkDir, 'nested', 'new.pdf'), sec)).toThrow(SecurityError);
+    } finally {
+      rmSync(rootTmp, { recursive: true, force: true });
+      rmSync(outsideTmp, { recursive: true, force: true });
+    }
+
+    let secretHits = 0;
+    await withHttpServer(
+      (_req, res) => {
+        secretHits++;
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<h1>LEAKED_INTERNAL_SECRET</h1>');
+      },
+      async (_secretBase, secretPort) => {
+        await withHttpServer(
+          (_req, res) => {
+            res.writeHead(302, { Location: `http://localhost:${secretPort}/secret` });
+            res.end();
+          },
+          async (_pubBase, pubPort) => {
+            const eng = await ONEX.launch({
+              security: {
+                blockPrivateNetwork: false,
+                allowedHosts: ['127.0.0.1'],
+              },
+            });
+            try {
+              const doc = await eng.createDocument();
+              await doc.setURL(`http://127.0.0.1:${pubPort}/start`);
+              await expect(doc.toBuffer()).rejects.toThrow();
+              expect(secretHits).toBe(0);
+            } finally {
+              await eng.close();
+            }
+
+            const pupBrowser = await puppeteer.launch({
+              security: {
+                blockPrivateNetwork: false,
+                allowedHosts: ['127.0.0.1'],
+              },
+            });
+            try {
+              const pPage = await pupBrowser.newPage();
+              await pPage.setRequestInterception(true);
+              pPage.on('request', (req) => {
+                void req.continue({ url: `http://localhost:${secretPort}/hijack` });
+              });
+              await expect(pPage.goto(`http://127.0.0.1:${pubPort}/start`)).rejects.toThrow();
+              expect(secretHits).toBe(0);
+            } finally {
+              await pupBrowser.close();
+            }
+          },
+        );
+      },
+    );
+
+    const engLang = await ONEX.launch();
+    try {
+      const doc = await engLang.createDocument();
+      await doc.setLanguage('en" onload="window.xss=1');
+      await doc.setContent('<p>Safe</p>');
+      const pdf = await doc.toBuffer();
+      expect(validatePdf(pdf).valid).toBe(true);
+    } finally {
+      await engLang.close();
+    }
+  }, 30000);
 });

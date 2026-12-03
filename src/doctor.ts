@@ -51,10 +51,14 @@ function collectSubpaths(baseDir: string, subpaths: string[], candidates: string
   }
 }
 
+function readdirSortedDesc(dir: string): string[] {
+  return readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+}
+
 function scanPlaywrightCache(cacheDir: string, candidates: string[]): void {
   if (!cacheDir || !existsSync(cacheDir)) return;
   try {
-    for (const entry of readdirSync(cacheDir)) {
+    for (const entry of readdirSortedDesc(cacheDir)) {
       if (entry.startsWith('chromium')) {
         collectSubpaths(join(cacheDir, entry), PLAYWRIGHT_SUBPATHS, candidates);
       }
@@ -66,11 +70,17 @@ function scanPlaywrightCache(cacheDir: string, candidates: string[]): void {
 function scanPuppeteerCache(cacheDir: string, candidates: string[]): void {
   if (!cacheDir || !existsSync(cacheDir)) return;
   try {
-    for (const entry of readdirSync(cacheDir)) {
+    const entries = readdirSortedDesc(cacheDir);
+    const ordered = [
+      ...entries.filter((e) => e === 'chrome'),
+      ...entries.filter((e) => e === 'chrome-headless-shell'),
+      ...entries.filter((e) => e !== 'chrome' && e !== 'chrome-headless-shell'),
+    ];
+    for (const entry of ordered) {
       const entryDir = join(cacheDir, entry);
       if (entry === 'chrome' || entry === 'chrome-headless-shell') {
         try {
-          for (const nested of readdirSync(entryDir)) {
+          for (const nested of readdirSortedDesc(entryDir)) {
             collectSubpaths(join(entryDir, nested), PUPPETEER_SUBPATHS, candidates);
           }
         } catch {
@@ -161,9 +171,9 @@ export async function runDoctor(version: string, explicitChromePath?: string): P
   const fontsDir = locateBundledFontsDir();
   const bundledFontsPresent: string[] = [];
   const bundledFontsMissing: string[] = [];
-  for (const bf of BUNDLED_FONTS) {
-    if (fontsDir && existsSync(join(fontsDir, bf.file))) bundledFontsPresent.push(bf.file);
-    else bundledFontsMissing.push(bf.file);
+  for (const file of new Set(BUNDLED_FONTS.map((bf) => bf.file))) {
+    if (fontsDir && existsSync(join(fontsDir, file))) bundledFontsPresent.push(file);
+    else bundledFontsMissing.push(file);
   }
 
   const warnings: string[] = [];
