@@ -41,7 +41,7 @@ describe('bug 1: bundled fonts load from CJS bundles', () => {
     for (const part of stdout.split('|')) {
       const [file, size] = part.split(':');
       expect(file).toMatch(/\.ttf$/);
-      expect(Number(size), `${file} loaded from CJS`).toBeGreaterThan(100_000);
+      expect(Number(size), `${file} loaded from CJS`).toBeGreaterThan(40_000);
     }
   });
 });

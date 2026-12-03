@@ -18,10 +18,12 @@ import {
 import { parsePdf, deref } from '../pdf/parser.js';
 import { writePdf } from '../pdf/writer.js';
 import { optimizePdf } from '../optimize/index.js';
+import { assertNotSignedForMutation } from '../pdf/signature-guard.js';
 
 export interface MergeOptions {
   title?: string;
   deduplicateResources?: boolean;
+  allowModifySigned?: boolean;
 }
 
 export interface MergeResult {
@@ -50,6 +52,7 @@ export interface WatermarkOptions {
   color?: [number, number, number];
   position?: 'diagonal' | 'center' | 'top' | 'bottom';
   pages?: number[] | 'all';
+  allowModifySigned?: boolean;
 }
 
 interface LeafPageEntry {
@@ -162,6 +165,9 @@ function buildPageDictWithInherited(
 export function mergePdfs(inputs: Buffer[], opts: MergeOptions = {}): MergeResult {
   if (inputs.length === 0) throw new Error('mergePdfs requires at least one input');
   const parsedDocs = inputs.map((b) => parsePdf(b));
+  for (const pd of parsedDocs) {
+    assertNotSignedForMutation(pd, 'merge signed PDFs', opts.allowModifySigned);
+  }
 
   const objects = new Map<number, IndirectObject>();
   let next = 3;
@@ -230,7 +236,7 @@ export function mergePdfs(inputs: Buffer[], opts: MergeOptions = {}): MergeResul
   };
 
   if (opts.deduplicateResources !== false) {
-    const opt = optimizePdf(working, { level: 'balanced', stripMetadata: false });
+    const opt = optimizePdf(working, { level: 'balanced', stripMetadata: false, allowModifySigned: opts.allowModifySigned });
     return {
       bytes: opt.bytes,
       pageCount: realPageCount,
@@ -291,8 +297,13 @@ export function parsePageSelection(selection: string | number[], totalPages: num
   return out;
 }
 
-export function extractPages(input: Buffer, pages: number[] | string): ExtractPagesResult {
+export function extractPages(
+  input: Buffer,
+  pages: number[] | string,
+  opts: { allowModifySigned?: boolean } = {},
+): ExtractPagesResult {
   const parsed = parsePdf(input);
+  assertNotSignedForMutation(parsed, 'extract pages from signed PDF', opts.allowModifySigned);
   const leaves = collectLeafPages(parsed);
   if (leaves.length === 0) throw new Error('Input PDF has no pages');
   const selectedNums = parsePageSelection(pages, leaves.length);
@@ -347,7 +358,7 @@ export function extractPages(input: Buffer, pages: number[] | string): ExtractPa
     startXref: 0,
   };
 
-  const opt = optimizePdf(working, { level: 'balanced', stripMetadata: false });
+  const opt = optimizePdf(working, { level: 'balanced', stripMetadata: false, allowModifySigned: opts.allowModifySigned });
   return {
     bytes: opt.bytes,
     pageCount: kids.length,
@@ -447,6 +458,7 @@ export function watermarkPdf(input: Buffer, opts: WatermarkOptions): Buffer {
   const b = Math.min(1, Math.max(0, color[2]));
 
   const parsed = parsePdf(input);
+  assertNotSignedForMutation(parsed, 'watermark signed PDF', opts.allowModifySigned);
   const leaves = collectLeafPages(parsed);
   if (leaves.length === 0) throw new Error('Input PDF has no pages');
 

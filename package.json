@@ -55,6 +55,11 @@
       "types": "./dist/types/optimize/index.d.ts",
       "import": "./dist/esm/optimize/index.js",
       "require": "./dist/cjs/optimize.cjs"
+    },
+    "./compliance": {
+      "types": "./dist/types/compliance/index.d.ts",
+      "import": "./dist/esm/compliance/index.js",
+      "require": "./dist/cjs/compliance.cjs"
     }
   },
   "files": [

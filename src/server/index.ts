@@ -3,15 +3,26 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import {
   SecurityError,
   VERSION,
+  chanakyaToUnicode,
+  enforcePdfA,
+  extractInvoiceData,
   extractPages,
+  extractTables,
   inspectPdf,
+  inspectScanQuality,
+  krutiDevToUnicode,
   mergePdfs,
+  normalizeLegacyIndicHtml,
   optimizePdf,
   splitPdf,
+  validatePdfA,
+  verifyPdfSignatures,
   watermarkPdf,
   type DocumentMetadata,
   type LaunchOptions,
+  type LegacyFontEncoding,
   type OptimizationLevel,
+  type PdfALevel,
   type RenderOptions,
   type WatermarkOptions,
 } from '../index.js';
@@ -47,13 +58,14 @@ function constantTimeTokenMatch(provided: string, expected: string): boolean {
   return timingSafeEqual(h1, h2);
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(payload);
 }
@@ -195,7 +207,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         if (!['none', 'fast', 'balanced', 'maximum'].includes(level)) {
           throw new HttpBodyError(400, `Unknown optimization level: ${level}`);
         }
-        const { bytes, report } = optimizePdf(raw, { level });
+        const { bytes, report } = optimizePdf(raw, {
+          level,
+          allowModifySigned: body.allowModifySigned === true,
+        });
         sendPdf(res, bytes, { 'X-ONEX-Saved-Percent': report.savedPercent.toFixed(1) });
         return;
       }
@@ -205,6 +220,62 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         const info = inspectPdf(raw);
         sendJson(res, 200, info);
         return;
+      }
+
+      if (urlPath === '/tables') {
+        const raw = decodeBase64Pdf(body.pdfBase64);
+        if (body.invoice === true) {
+          sendJson(res, 200, extractInvoiceData(raw));
+        } else {
+          sendJson(res, 200, { tables: extractTables(raw) });
+        }
+        return;
+      }
+
+      if (urlPath === '/scan-quality') {
+        const raw = decodeBase64Pdf(body.pdfBase64);
+        sendJson(res, 200, inspectScanQuality(raw));
+        return;
+      }
+
+      if (urlPath === '/verify-signatures') {
+        const raw = decodeBase64Pdf(body.pdfBase64);
+        sendJson(res, 200, verifyPdfSignatures(raw));
+        return;
+      }
+
+      if (urlPath === '/pdfa') {
+        const raw = decodeBase64Pdf(body.pdfBase64);
+        const level = (body.level === 'PDF/A-1b' ? 'PDF/A-1b' : 'PDF/A-2b') as PdfALevel;
+        if (body.action === 'enforce') {
+          const out = enforcePdfA(raw, {
+            level,
+            title: typeof body.title === 'string' ? body.title : undefined,
+            author: typeof body.author === 'string' ? body.author : undefined,
+            allowModifySigned: body.allowModifySigned === true,
+          });
+          sendPdf(res, out.bytes, {
+            'X-ONEX-PDFA-Level': level,
+            'X-ONEX-PDFA-Compliant': String(out.validation.compliant),
+          });
+        } else {
+          sendJson(res, 200, validatePdfA(raw, level));
+        }
+        return;
+      }
+
+      if (urlPath === '/convert-legacy') {
+        const enc = (body.encoding === 'krutidev' || body.encoding === 'chanakya' ? body.encoding : 'auto') as LegacyFontEncoding;
+        if (typeof body.html === 'string') {
+          sendJson(res, 200, { html: normalizeLegacyIndicHtml(body.html, enc) });
+          return;
+        }
+        if (typeof body.text === 'string') {
+          const converted = enc === 'chanakya' ? chanakyaToUnicode(body.text) : krutiDevToUnicode(body.text);
+          sendJson(res, 200, { text: converted });
+          return;
+        }
+        throw new HttpBodyError(400, 'Provide "text" or "html"');
       }
 
       if (urlPath === '/merge') {
@@ -218,6 +289,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         const result = mergePdfs(inputs, {
           title: typeof body.title === 'string' ? body.title : undefined,
           deduplicateResources: body.deduplicateResources !== false,
+          allowModifySigned: body.allowModifySigned === true,
         });
         sendPdf(res, result.bytes, {
           'X-ONEX-Page-Count': String(result.pageCount),
@@ -252,7 +324,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         if (typeof pages !== 'string' && !Array.isArray(pages)) {
           throw new HttpBodyError(400, 'Provide "pages" (e.g. "1-3,5"), "chunkSize", or "ranges"');
         }
-        const resSplit = extractPages(raw, pages as string | number[]);
+        const resSplit = extractPages(raw, pages as string | number[], {
+          allowModifySigned: body.allowModifySigned === true,
+        });
         sendPdf(res, resSplit.bytes, { 'X-ONEX-Page-Count': String(resSplit.pageCount) });
         return;
       }
@@ -269,6 +343,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
           angle: typeof body.angle === 'number' ? body.angle : undefined,
           position: typeof body.position === 'string' ? (body.position as WatermarkOptions['position']) : undefined,
           pages: Array.isArray(body.pages) ? (body.pages as number[]) : undefined,
+          allowModifySigned: body.allowModifySigned === true,
         };
         const bytes = watermarkPdf(raw, wmOpts);
         sendPdf(res, bytes);
@@ -281,8 +356,13 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         sendJson(res, err.statusCode, { error: err.message });
         return;
       }
-      if (err instanceof SecurityError || (err as { code?: string })?.code?.startsWith('ONEX_')) {
-        sendJson(res, 403, { error: (err as Error).message, code: (err as { code?: string }).code });
+      const errCode = (err as { code?: string })?.code;
+      if (errCode === 'ONEX_QUEUE_FULL' || errCode === 'ONEX_QUEUE_TIMEOUT') {
+        sendJson(res, 503, { error: (err as Error).message, code: errCode }, { 'Retry-After': '5' });
+        return;
+      }
+      if (err instanceof SecurityError || errCode?.startsWith('ONEX_')) {
+        sendJson(res, 403, { error: (err as Error).message, code: errCode });
         return;
       }
       sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });

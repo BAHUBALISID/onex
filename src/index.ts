@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -35,8 +36,43 @@ import {
   type SecurityOptions,
 } from './security.js';
 import { optimizePdf, type OptimizeReport, type OptimizationLevel } from './optimize/index.js';
-import { inspectPdf, validatePdf, extractText, type PdfInspection, type ValidationResult } from './inspect/index.js';
-import { analyzeText, type TextDiagnostics } from './unicode/index.js';
+import {
+  inspectPdf,
+  inspectScanQuality,
+  validatePdf,
+  extractText,
+  extractPositionedText,
+  extractTables,
+  extractInvoiceData,
+  isValidGstin,
+  type PdfInspection,
+  type ValidationResult,
+  type ScanQualityReport,
+  type PositionedTextRun,
+  type ExtractedTable,
+  type TableExtractionOptions,
+  type ExtractedInvoiceItem,
+  type ExtractedInvoiceData,
+} from './inspect/index.js';
+import {
+  analyzeText,
+  krutiDevToUnicode,
+  chanakyaToUnicode,
+  normalizeLegacyIndicHtml,
+  type TextDiagnostics,
+  type LegacyFontEncoding,
+} from './unicode/index.js';
+import {
+  enforcePdfA,
+  isSignedPdf,
+  validatePdfA,
+  verifyPdfSignatures,
+  type PdfALevel,
+  type PdfAValidationResult,
+  type EnforcePdfAOptions,
+  type EnforcePdfAResult,
+  type PdfSignatureVerificationResult,
+} from './compliance/index.js';
 import {
   mergePdfs,
   extractPages,
@@ -71,6 +107,11 @@ export const VERSION = resolvePackageVersion();
 
 export type Backend = 'chromium';
 
+export interface RenderCacheOptions {
+  maxEntries?: number;
+  ttlMs?: number;
+}
+
 export interface LaunchOptions {
   backend?: Backend;
   executablePath?: string;
@@ -78,6 +119,9 @@ export interface LaunchOptions {
   security?: SecurityOptions;
   headless?: boolean;
   allowInsecureSandboxForRoot?: boolean;
+  maxQueueSize?: number;
+  queueTimeoutMs?: number;
+  cache?: boolean | RenderCacheOptions;
 }
 
 export interface Capabilities {
@@ -154,6 +198,13 @@ export interface DocumentMetadata {
 
 export type WaitUntil = OnexWaitUntil;
 
+export interface PageNumbersOptions {
+  format?: string;
+  fontSize?: number;
+  color?: string;
+  align?: 'left' | 'center' | 'right';
+}
+
 export interface RenderOptions {
   format?: FormatName;
   size?: PageSize;
@@ -175,6 +226,13 @@ export interface RenderOptions {
   singlePage?: boolean;
   maxImageDpi?: number;
   imageQuality?: number;
+  grayscaleImages?: boolean;
+  maxBytes?: number;
+  reportMode?: boolean;
+  avoidRowSplits?: boolean;
+  pageNumbers?: boolean | PageNumbersOptions;
+  pdfA?: PdfALevel;
+  convertLegacyFonts?: LegacyFontEncoding | false;
   tagged?: boolean;
 }
 
@@ -218,20 +276,53 @@ function isRoot(): boolean {
 
 class Limiter {
   private active = 0;
-  private queue: Array<() => void> = [];
-  constructor(private readonly max: number) {}
+  private queue: Array<{ wake: () => void; cancel: () => void }> = [];
+  constructor(
+    private readonly max: number,
+    private readonly maxQueueSize = 100,
+    private readonly queueTimeoutMs = 30_000,
+  ) {}
   async acquire(): Promise<void> {
     if (this.active < this.max) {
       this.active++;
       return;
     }
-    await new Promise<void>((res) => this.queue.push(res));
+    if (this.queue.length >= this.maxQueueSize) {
+      throw new SecurityError(
+        `Render queue is full (${this.queue.length}/${this.maxQueueSize}); retry shortly`,
+        'ONEX_QUEUE_FULL',
+      );
+    }
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const entry = {
+        wake: () => {
+          if (timer) clearTimeout(timer);
+          resolve();
+        },
+        cancel: () => {
+          if (timer) clearTimeout(timer);
+          reject(new SecurityError('Timed out waiting in render queue', 'ONEX_QUEUE_TIMEOUT'));
+        },
+      };
+      this.queue.push(entry);
+      if (this.queueTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          const idx = this.queue.indexOf(entry);
+          if (idx >= 0) {
+            this.queue.splice(idx, 1);
+            entry.cancel();
+          }
+        }, this.queueTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }
+    });
     this.active++;
   }
   release(): void {
     this.active--;
     const next = this.queue.shift();
-    if (next) next();
+    if (next) next.wake();
   }
 }
 
@@ -319,16 +410,80 @@ export class ONEXDocument {
     this.assertContent();
     const merged: RenderOptions = { ...this.renderOptions, ...opts };
     const level: OptimizationLevel = merged.optimize ?? 'balanced';
-    const bytes = await this.engine.renderInternal(this, merged);
-    this.rawBytes = bytes;
-    if (level === 'none') {
-      this.optimizedBytes = bytes;
-      this.optReport = null;
-      return bytes;
+
+    const cacheKey =
+      !this.usedLiveContext && this.url === null && this.html !== null
+        ? this.engine.computeRenderCacheKey(this.html, merged, this.language, this.metadata)
+        : null;
+    if (cacheKey) {
+      const hit = this.engine.getCachedRender(cacheKey);
+      if (hit) {
+        this.optimizedBytes = hit;
+        this.rawBytes = hit;
+        return Buffer.from(hit);
+      }
     }
-    const { bytes: optimized, report } = optimizePdf(bytes, { level });
+
+    const applyOpt = (raw: Buffer, optLevel: OptimizationLevel, stripExtra = false): { bytes: Buffer; report: OptimizeReport | null } => {
+      if (optLevel === 'none') return { bytes: raw, report: null };
+      const res = optimizePdf(raw, {
+        level: optLevel,
+        stripMetadata: stripExtra ? true : undefined,
+        stripInfo: stripExtra ? true : undefined,
+      });
+      return { bytes: res.bytes, report: res.report };
+    };
+
+    let bytes = await this.engine.renderInternal(this, merged);
+    this.rawBytes = bytes;
+    let { bytes: optimized, report } = applyOpt(bytes, level);
+
+    const maxBytes = merged.maxBytes;
+    if (
+      maxBytes &&
+      Number.isFinite(maxBytes) &&
+      maxBytes > 0 &&
+      optimized.length > maxBytes &&
+      !this.usedLiveContext &&
+      (this.html !== null || this.url !== null)
+    ) {
+      const passes: Array<{ maxImageDpi: number; imageQuality: number; grayscaleImages: boolean }> = [
+        { maxImageDpi: 125, imageQuality: 0.7, grayscaleImages: merged.grayscaleImages ?? false },
+        { maxImageDpi: 96, imageQuality: 0.54, grayscaleImages: merged.grayscaleImages ?? false },
+        { maxImageDpi: 72, imageQuality: 0.36, grayscaleImages: true },
+      ];
+      for (const pass of passes) {
+        const candidateRaw = await this.engine.renderInternal(this, {
+          ...merged,
+          maxImageDpi: pass.maxImageDpi,
+          imageQuality: pass.imageQuality,
+          grayscaleImages: pass.grayscaleImages,
+        });
+        const candidateOpt = applyOpt(candidateRaw, 'maximum', true);
+        if (candidateOpt.bytes.length < optimized.length) {
+          bytes = candidateRaw;
+          optimized = candidateOpt.bytes;
+          report = candidateOpt.report;
+        }
+        if (optimized.length <= maxBytes) break;
+      }
+    }
+
+    if (merged.pdfA) {
+      const pdfa = enforcePdfA(optimized, {
+        level: merged.pdfA,
+        title: this.metadata.title,
+        author: this.metadata.author,
+      });
+      optimized = pdfa.bytes;
+    }
+
+    this.rawBytes = bytes;
     this.optimizedBytes = optimized;
     this.optReport = report;
+    if (cacheKey) {
+      this.engine.setCachedRender(cacheKey, optimized);
+    }
     return optimized;
   }
 
@@ -416,8 +571,11 @@ export class ONEXDocument {
     return this.security;
   }
 
+  private usedLiveContext = false;
+
   private async livePage() {
     if (this.closed) throw new Error('Document is closed');
+    this.usedLiveContext = true;
     const { live, recovered } = await this.engine.pagePool.acquire(this);
     if (recovered) this.recoveredOnce = true;
     live.page.setDefaultTimeout(this.security.timeoutMs);
@@ -924,11 +1082,21 @@ export class ONEXEngine {
     this.browser = null;
   }
 
-  private constructor(backend: Backend, security: ResolvedSecurity) {
+  private cacheConfig: { maxEntries: number; ttlMs: number } | null = null;
+  private renderCache = new Map<string, { bytes: Buffer; expiresAt: number }>();
+
+  private constructor(
+    backend: Backend,
+    security: ResolvedSecurity,
+    maxQueueSize = 100,
+    queueTimeoutMs = 30_000,
+    cacheConfig: { maxEntries: number; ttlMs: number } | null = null,
+  ) {
     this.backend = backend;
     this.security = security;
     this.fonts = new FontManager();
-    this.limiter = new Limiter(security.maxConcurrency);
+    this.limiter = new Limiter(security.maxConcurrency, maxQueueSize, queueTimeoutMs);
+    this.cacheConfig = cacheConfig;
     const engine = this;
     this.pagePool = new PagePool({
       get epoch() {
@@ -936,6 +1104,45 @@ export class ONEXEngine {
       },
       ensureBrowser: () => engine.ensureBrowser(),
       newDocumentContext: () => engine.newDocumentContext(),
+    });
+  }
+
+  computeRenderCacheKey(
+    html: string,
+    opts: RenderOptions,
+    language: string | null,
+    metadata: DocumentMetadata,
+  ): string | null {
+    if (!this.cacheConfig) return null;
+    const h = createHash('sha256');
+    h.update(html);
+    h.update('\0');
+    h.update(JSON.stringify({ opts, language, metadata, fonts: this.fonts.list().map((f) => f.id) }));
+    return h.digest('hex');
+  }
+
+  getCachedRender(key: string): Buffer | null {
+    if (!this.cacheConfig) return null;
+    const entry = this.renderCache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      this.renderCache.delete(key);
+      return null;
+    }
+    this.renderCache.delete(key);
+    this.renderCache.set(key, entry);
+    return entry.bytes;
+  }
+
+  setCachedRender(key: string, bytes: Buffer): void {
+    if (!this.cacheConfig) return;
+    if (this.renderCache.size >= this.cacheConfig.maxEntries) {
+      const oldest = this.renderCache.keys().next().value;
+      if (oldest !== undefined) this.renderCache.delete(oldest);
+    }
+    this.renderCache.set(key, {
+      bytes: Buffer.from(bytes),
+      expiresAt: Date.now() + this.cacheConfig.ttlMs,
     });
   }
 
@@ -980,7 +1187,22 @@ export class ONEXEngine {
       throw new Error(`Unknown backend '${backend}'. ONEX currently supports: chromium.`);
     }
     const security = resolveSecurity(opts.security);
-    const engine = new ONEXEngine(backend, security);
+    const cacheCfg =
+      opts.cache === true
+        ? { maxEntries: 64, ttlMs: 60_000 }
+        : opts.cache && typeof opts.cache === 'object'
+          ? {
+              maxEntries: Math.max(1, opts.cache.maxEntries ?? 64),
+              ttlMs: Math.max(100, opts.cache.ttlMs ?? 60_000),
+            }
+          : null;
+    const engine = new ONEXEngine(
+      backend,
+      security,
+      opts.maxQueueSize ?? 100,
+      opts.queueTimeoutMs ?? security.timeoutMs,
+      cacheCfg,
+    );
 
     const exe = await findChromium(opts.executablePath);
     if (!exe) {
@@ -1133,10 +1355,28 @@ export class ONEXEngine {
       } else if (url) {
         await page.goto(url, { waitUntil, timeout });
       } else {
-        const html = doc.getHtml() ?? '';
+        const rawHtml = doc.getHtml() ?? '';
+        const legacyMode = opts.convertLegacyFonts;
+        const normalizedHtml =
+          legacyMode === false
+            ? rawHtml
+            : normalizeLegacyIndicHtml(rawHtml, legacyMode ?? 'auto');
         const lang = doc.getLanguage();
-        const wrapped = ensureHtmlDoc(html, lang);
+        const wrapped = ensureHtmlDoc(normalizedHtml, lang);
         await page.setContent(wrapped, { waitUntil, timeout });
+      }
+
+      if (opts.reportMode || opts.avoidRowSplits) {
+        await page.addStyleTag({
+          content: [
+            '@media print {',
+            '  thead { display: table-header-group !important; }',
+            '  tfoot { display: table-footer-group !important; }',
+            '  tr, .avoid-break { break-inside: avoid !important; page-break-inside: avoid !important; }',
+            '  h1, h2, h3, h4 { break-after: avoid !important; page-break-after: avoid !important; }',
+            '}',
+          ].join('\n'),
+        });
       }
 
       if (opts.emulateMedia) {
@@ -1199,9 +1439,10 @@ export class ONEXEngine {
 
       const maxDpi = opts.maxImageDpi ?? 200;
       const quality = opts.imageQuality ?? 0.82;
-      if (maxDpi > 0) {
+      const grayscale = opts.grayscaleImages === true;
+      if (maxDpi > 0 || grayscale) {
         await page.evaluate(
-          async ({ dpi, q }) => {
+          async ({ dpi, q, gray }) => {
             const jobs: Promise<void>[] = [];
             for (const img of Array.from(document.images)) {
               const w = img.naturalWidth;
@@ -1209,10 +1450,10 @@ export class ONEXEngine {
               if (!w || !h) continue;
               const rect = img.getBoundingClientRect();
               if (rect.width < 1 || rect.height < 1) continue;
-              const maxW = Math.ceil(rect.width * (dpi / 96) * 1.25);
-              const maxH = Math.ceil(rect.height * (dpi / 96) * 1.25);
-              if (w <= maxW && h <= maxH) continue;
-              const scale = Math.min(maxW / w, maxH / h);
+              const maxW = dpi > 0 ? Math.ceil(rect.width * (dpi / 96) * 1.25) : w;
+              const maxH = dpi > 0 ? Math.ceil(rect.height * (dpi / 96) * 1.25) : h;
+              if (!gray && w <= maxW && h <= maxH) continue;
+              const scale = Math.min(1, maxW / w, maxH / h);
               jobs.push(
                 (async () => {
                   try {
@@ -1221,16 +1462,24 @@ export class ONEXEngine {
                     c.height = Math.max(1, Math.round(h * scale));
                     const ctx = c.getContext('2d', { willReadFrequently: true });
                     if (!ctx) return;
+                    if (gray && typeof ctx.filter === 'string') ctx.filter = 'grayscale(1)';
                     ctx.drawImage(img, 0, 0, c.width, c.height);
                     let hasAlpha = false;
                     try {
-                      const data = ctx.getImageData(0, 0, c.width, c.height).data;
-                      for (let i = 3; i < data.length; i += 4) {
-                        if (data[i] < 255) {
+                      const imgData = ctx.getImageData(0, 0, c.width, c.height);
+                      const data = imgData.data;
+                      for (let i = 0; i < data.length; i += 4) {
+                        if (gray) {
+                          const y = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+                          data[i] = y;
+                          data[i + 1] = y;
+                          data[i + 2] = y;
+                        }
+                        if (data[i + 3] < 255) {
                           hasAlpha = true;
-                          break;
                         }
                       }
+                      if (gray) ctx.putImageData(imgData, 0, 0);
                     } catch {
                       return;
                     }
@@ -1247,7 +1496,7 @@ export class ONEXEngine {
             }
             await Promise.all(jobs);
           },
-          { dpi: maxDpi, q: quality },
+          { dpi: maxDpi, q: quality, gray: grayscale },
         );
       }
 
@@ -1285,7 +1534,22 @@ export class ONEXEngine {
       const isThermal = !opts.size && (format === '80mm' || format === '58mm');
       const useSinglePage = opts.singlePage ?? isThermal;
       const landscape = opts.landscape ?? false;
-      const margins = opts.margins ?? { top: 0, bottom: 0, left: 0, right: 0 };
+      const wantPageNumbers = Boolean(opts.pageNumbers) || (Boolean(opts.reportMode) && opts.pageNumbers !== false);
+      const rawMargins = opts.margins ?? {};
+      const margins: CssMargins = {
+        top: rawMargins.top ?? (opts.reportMode ? '12mm' : 0),
+        bottom: rawMargins.bottom ?? (wantPageNumbers ? '14mm' : opts.reportMode ? '12mm' : 0),
+        left: rawMargins.left ?? (opts.reportMode ? '10mm' : 0),
+        right: rawMargins.right ?? (opts.reportMode ? '10mm' : 0),
+      };
+      const footerTemplate =
+        opts.footerTemplate ??
+        (wantPageNumbers
+          ? buildPageNumberFooterTemplate(
+              typeof opts.pageNumbers === 'object' && opts.pageNumbers !== null ? opts.pageNumbers : {},
+            )
+          : undefined);
+      const headerTemplate = opts.headerTemplate ?? (wantPageNumbers ? '<span></span>' : undefined);
 
       let pdfHeightPt = isThermal ? 144 : size.height;
       if (useSinglePage) {
@@ -1344,9 +1608,9 @@ export class ONEXEngine {
             },
             printBackground: opts.printBackground ?? true,
             preferCSSPageSize: useSinglePage ? false : (opts.preferCSSPageSize ?? true),
-            displayHeaderFooter: Boolean(opts.headerTemplate || opts.footerTemplate),
-            headerTemplate: opts.headerTemplate,
-            footerTemplate: opts.footerTemplate,
+            displayHeaderFooter: Boolean(headerTemplate || footerTemplate),
+            headerTemplate,
+            footerTemplate,
             tagged: opts.tagged ?? false,
             scale: opts.scale && opts.scale > 0 && opts.scale <= 2 ? opts.scale : 1,
           }),
@@ -1521,10 +1785,58 @@ export async function inspectFont(pathOrBuffer: string | Buffer): Promise<FontIn
   return fm.inspectFontFile(pathOrBuffer);
 }
 
-export { optimizePdf, inspectPdf, validatePdf, extractText };
-export type { OptimizeReport, OptimizationLevel, PdfInspection, ValidationResult };
-export { analyzeText };
-export type { TextDiagnostics };
+function escapeHtmlAttr(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildPageNumberFooterTemplate(opts: PageNumbersOptions): string {
+  const fmt = escapeHtmlAttr(opts.format ?? 'Page {page} of {total}')
+    .replace(/\{page\}/g, '<span class="pageNumber"></span>')
+    .replace(/\{total\}/g, '<span class="totalPages"></span>');
+  const size = Math.min(20, Math.max(7, opts.fontSize ?? 9));
+  const color = (opts.color ?? '#555555').replace(/[^A-Za-z0-9#(),.\s%-]/g, '');
+  const align = opts.align === 'left' || opts.align === 'center' ? opts.align : 'right';
+  return `<div style="width:100%;font-family:system-ui,-apple-system,sans-serif;font-size:${size}px;color:${color};text-align:${align};padding:0 12mm;">${fmt}</div>`;
+}
+
+export {
+  optimizePdf,
+  inspectPdf,
+  inspectScanQuality,
+  validatePdf,
+  extractText,
+  extractPositionedText,
+  extractTables,
+  extractInvoiceData,
+  isValidGstin,
+};
+export type {
+  OptimizeReport,
+  OptimizationLevel,
+  PdfInspection,
+  ValidationResult,
+  ScanQualityReport,
+  PositionedTextRun,
+  ExtractedTable,
+  TableExtractionOptions,
+  ExtractedInvoiceItem,
+  ExtractedInvoiceData,
+};
+export { analyzeText, krutiDevToUnicode, chanakyaToUnicode, normalizeLegacyIndicHtml };
+export type { TextDiagnostics, LegacyFontEncoding };
+export { verifyPdfSignatures, isSignedPdf, validatePdfA, enforcePdfA };
+export type {
+  PdfALevel,
+  PdfAValidationResult,
+  EnforcePdfAOptions,
+  EnforcePdfAResult,
+  PdfSignatureVerificationResult,
+};
 export { SecurityError };
 export type { SecurityOptions, ResolvedSecurity };
 export { mergePdfs, extractPages, splitPdf, watermarkPdf };

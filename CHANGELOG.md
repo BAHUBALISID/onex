@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (SaaS/ERP & Government Sector Suite)
+- **SaaS/ERP invoice & multi-page table extraction:** Added `extractPositionedText()`, `extractTables()` (CTM/`Tm`/`TJ`/Form-XObject coordinate engine with multi-page repeating header deduplication and sparse cell alignment), `extractInvoiceData()`, and `isValidGstin()` (GSTN Mod-36 checksum validation).
+- **Financial & ledger report pagination:** Added `reportMode`, `avoidRowSplits`, and XSS-escaped dynamic `pageNumbers` (`"Page X of Y"`) footer templates in `RenderOptions`.
+- **High-load queue backpressure & LRU cache:** Added `maxQueueSize` (`ONEX_QUEUE_FULL` -> HTTP `503 Retry-After: 5`), `queueTimeoutMs` (`ONEX_QUEUE_TIMEOUT`), and opt-in SHA-256 LRU `cache` to `ONEX.launch()` (isolated away from stateful live/URL renders).
+- **Indic & RTL script expansion:** Bundled `NotoSansBengali-Regular.ttf`, `NotoSansTamil-Regular.ttf`, and `NotoSansArabic-Regular.ttf`, plus automatic `dir="auto"` / `unicode-bidi: plaintext` bidi protection for Arabic text.
+- **GovTech scan quality & strict size targets:** Added `inspectScanQuality()` (`searchable | scanned | hybrid | empty`, per-page estimated DPI, `<150 DPI` blur warnings, `under200Kb` flag) and multi-pass `maxBytes` / `grayscaleImages` image downsampling in `toBuffer()`.
+- **PKCS#7 signature verification & signed-PDF protection:** Added `verifyPdfSignatures()` and `isSignedPdf()` (`/ByteRange` bounds, SHA/MD5 digest verification, CMS `SignedData` + X.509 certificate verification), fixed incremental `xref` parsing across `/Prev` updates, and added `ONEX_SIGNED_DOCUMENT_IMMUTABLE` mutation guards (`allowModifySigned` opt-in) across `optimizePdf()`, `mergePdfs()`, `extractPages()`, `watermarkPdf()`, and `enforcePdfA()`.
+- **`PDF/A-1b` and `PDF/A-2b` archival compliance:** Added `validatePdfA()`, `enforcePdfA()`, `RenderOptions.pdfA`, and the new `onex-pdf/compliance` subpath (uncompressed ISO 19005 XMP metadata, sRGB `OutputIntents` ICC profile, nested action/`URI`/`SMask` sanitization, and classic PDF 1.4 xref serialization).
+- **Legacy Hindi encoding converters:** Added `krutiDevToUnicode()`, `chanakyaToUnicode()`, `normalizeLegacyIndicHtml()`, and automatic `convertLegacyFonts` HTML pre-normalization.
+- **HTTP, MCP & CLI integration:** Exposed `/tables`, `/scan-quality`, `/verify-signatures`, `/pdfa`, and `/convert-legacy` HTTP endpoints, matching MCP tools (`onex_extract_tables`, `onex_inspect_scan`, `onex_verify_signatures`, `onex_pdfa`, `onex_convert_legacy`), and `onex tables`, `onex scan-quality`, `onex verify-signatures`, `onex pdfa`, `onex convert-legacy`, `--allow-modify-signed`, `--report`, `--page-numbers`, `--max-bytes`, `--grayscale`, and `--pdfa` CLI options.
+
 ## 1.3.1
 Reliability, security, Puppeteer parity, CLI, typography, and PDF post-processing release.
 

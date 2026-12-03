@@ -32,6 +32,7 @@ const entries = {
   merge: 'src/merge/index.ts',
   inspect: 'src/inspect/index.ts',
   optimize: 'src/optimize/index.ts',
+  compliance: 'src/compliance/index.ts',
   puppeteer: 'src/puppeteer/index.ts',
   server: 'src/server/index.ts',
   mcp: 'src/mcp/index.ts',
