@@ -314,8 +314,11 @@ describe('v1.3.1 bug fixes and security hardening', () => {
     expect(css).toContain('font-weight: 700');
     const stackScript = buildFallbackStackScript();
     expect(stackScript).toContain("'Noto Sans Devanagari'");
+    expect(stackScript).toContain("'Noto Sans Bengali'");
+    expect(stackScript).toContain("'Noto Sans Tamil'");
+    expect(stackScript).toContain("'Noto Sans Arabic'");
     expect(stackScript).toContain("'ONEX Rupee'");
-    expect(stackScript).toContain("out.push(DEVA, RUPEE)");
+    expect(stackScript).toContain('INJECTED_HEAD');
     expect(stackScript).toContain("if (!hasLatin) out.push(LATIN)");
 
     const engine = await ONEX.launch();

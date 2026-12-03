@@ -47,7 +47,8 @@
 | **Text shaping** | Chromium / HarfBuzz — Indic conjuncts, Arabic joining, and bidi rendered natively and verified |
 | **Unicode 16 pipeline** | Tables generated from official Unicode 16.0 UCD (scripts, grapheme clusters, emoji properties) |
 | **Smaller PDFs** | Custom optimizer: object-stream packing, stream + resource deduplication, reachability pruning, and recompression (**~17–21% smaller**, text stays searchable) |
-| **Pure-JS PDF toolkit** | Collision-free `mergePdfs()` with cross-document dedup, `extractPages()`, `splitPdf()`, and `watermarkPdf()` |
+| **Pure-JS PDF toolkit & compliance** | Collision-free `mergePdfs()`, `extractPages()`, `splitPdf()`, `watermarkPdf()`, table/invoice & GSTIN extraction (`extractTables()`, `extractInvoiceData()`, `isValidGstin()`), `inspectScanQuality()`, `verifyPdfSignatures()`, and `PDF/A-1b`/`PDF/A-2b` (`validatePdfA()`, `enforcePdfA()`) |
+| **Multilingual & legacy fonts** | Bundled Latin, Devanagari, Bengali, Tamil, Arabic, and `₹` Noto fonts, RTL bidi handling, plus `krutiDevToUnicode()` / `chanakyaToUnicode()` converters |
 | **Drop-in migration** | `onex-pdf/puppeteer` adapter lets existing Puppeteer code switch with a 1-line import change |
 | **POS & Batch ready** | Native `80mm` / `58mm` thermal receipt presets + bounded parallel `engine.renderBatch()` |
 | **Server & AI tools** | Built-in `onex serve` HTTP microservice (+ `Dockerfile`), `onex mcp` stdio MCP server, and `onex doctor` |
@@ -219,12 +220,17 @@ docker run -p 3000:3000 -e ONEX_API_KEY=your-secret-key onex-server
 
 Available endpoints:
 - `GET /health`
-- `POST /render` (`{ html | url, options?, language?, metadata? }` -> `application/pdf`)
-- `POST /optimize` (`{ pdfBase64, level? }` -> `application/pdf`)
+- `POST /render` (`{ html | url, options?, language?, metadata? }` -> `application/pdf`, `503 Retry-After: 5` on `ONEX_QUEUE_FULL`)
+- `POST /optimize` (`{ pdfBase64, level?, allowModifySigned? }` -> `application/pdf`)
 - `POST /inspect` (`{ pdfBase64 }` -> JSON report)
-- `POST /merge` (`{ pdfsBase64, title?, deduplicateResources? }` -> `application/pdf`)
-- `POST /split` (`{ pdfBase64, pages?, ranges?, chunkSize? }` -> `application/pdf` or `{ count, chunksBase64 }`)
-- `POST /watermark` (`{ pdfBase64, text, opacity?, fontSize?, angle?, position? }` -> `application/pdf`)
+- `POST /tables` (`{ pdfBase64, invoice? }` -> extracted tables or `extractInvoiceData()` result)
+- `POST /scan-quality` (`{ pdfBase64 }` -> scan classification, per-page DPI, `<200 KB` report)
+- `POST /verify-signatures` (`{ pdfBase64 }` -> PKCS#7 `/ByteRange` + certificate verification)
+- `POST /pdfa` (`{ pdfBase64, level?, enforce?, allowModifySigned? }` -> PDF/A compliance report or archival PDF)
+- `POST /convert-legacy` (`{ text | html, encoding? }` -> converted Unicode text/HTML)
+- `POST /merge` (`{ pdfsBase64, title?, deduplicateResources?, allowModifySigned? }` -> `application/pdf`)
+- `POST /split` (`{ pdfBase64, pages?, ranges?, chunkSize?, allowModifySigned? }` -> `application/pdf` or `{ count, chunksBase64 }`)
+- `POST /watermark` (`{ pdfBase64, text, opacity?, fontSize?, angle?, position?, allowModifySigned? }` -> `application/pdf`)
 
 ### Run as an MCP Server (for AI Agents)
 
@@ -232,7 +238,7 @@ Available endpoints:
 onex mcp
 ```
 
-Exposes `onex_doctor`, `onex_render_pdf`, `onex_inspect_pdf`, `onex_extract_text`, `onex_optimize_pdf`, `onex_merge_pdfs`, `onex_split_pdf`, and `onex_watermark_pdf` over stdio JSON-RPC 2.0 with strict path confinement.
+Exposes `onex_doctor`, `onex_render_pdf`, `onex_inspect_pdf`, `onex_extract_text`, `onex_extract_tables`, `onex_inspect_scan`, `onex_verify_signatures`, `onex_pdfa`, `onex_convert_legacy`, `onex_optimize_pdf`, `onex_merge_pdfs`, `onex_split_pdf`, and `onex_watermark_pdf` over stdio JSON-RPC 2.0 with strict path confinement.
 
 ---
 
@@ -252,7 +258,13 @@ Exposes `onex_doctor`, `onex_render_pdf`, `onex_inspect_pdf`, `onex_extract_text
 | `scale` | `1` | CSS pixel scale factor (up to `2`) |
 | `maxImageDpi` | `200` | Downscale oversized images (`0` disables); transparent PNGs stay PNG with alpha preserved |
 | `imageQuality` | `0.82` | JPEG quality (`0`–`1`) for re-encoded opaque images |
-| `fallbackFonts` | `true` | Auto-inject bundled Devanagari / Latin fallback fonts |
+| `fallbackFonts` | `true` | Auto-inject bundled Devanagari, Bengali, Tamil, Arabic, `₹`, and Latin fallback fonts |
+| `reportMode` | `false` | Repeating `<thead>`/`<tfoot>`, row break protection, and default dynamic `"Page X of Y"` footers |
+| `pageNumbers` | `false` | Custom/default footer pagination (`true` or `{ format, fontSize, color, align }`) |
+| `maxBytes` | — | Target maximum PDF byte budget via progressive image downsampling + maximum optimization |
+| `grayscaleImages` | `false` | Convert raster `<img>` assets to grayscale before embedding |
+| `pdfA` | — | Post-process rendered PDF into compliant `"PDF/A-1b"` or `"PDF/A-2b"` |
+| `convertLegacyFonts` | `"auto"` | Automatically normalize Kruti Dev & Chanakya HTML spans into Unicode Devanagari (`false` disables) |
 
 ---
 
@@ -270,6 +282,12 @@ onex inspect invoice.pdf
 onex optimize big.pdf small.pdf --level maximum
 onex validate invoice.pdf
 onex fonts NotoSansTamil-Regular.ttf
+onex render report.html out.pdf --report --page-numbers --pdfa PDF/A-2b --max-bytes 204800
+onex tables invoice.pdf --invoice
+onex scan-quality upload.pdf
+onex verify-signatures tender.pdf
+onex pdfa raw.pdf archival.pdf --level PDF/A-2b --enforce
+onex convert-legacy "Hkkjr" --encoding krutidev
 onex doctor --json
 onex serve --port 3000 --api-key "$ONEX_API_KEY"
 onex mcp
@@ -289,7 +307,8 @@ onex version
 | `onex-pdf/unicode` | Script detection, grapheme segmentation, and emoji analysis |
 | `onex-pdf/fonts` | Font inspection, coverage reporting, and fallback resolution |
 | `onex-pdf/optimize` | Stream recompression, resource deduplication, and object-stream packing |
-| `onex-pdf/inspect` | PDF inspection, structural validation, and `extractText()` |
+| `onex-pdf/inspect` | PDF inspection, structural validation, `extractText()`, `extractTables()`, `extractInvoiceData()`, `isValidGstin()`, and `inspectScanQuality()` |
+| `onex-pdf/compliance` | `verifyPdfSignatures()`, `isSignedPdf()`, `validatePdfA()`, and `enforcePdfA()` |
 | `onex-pdf/merge` | `mergePdfs()`, `extractPages()`, `splitPdf()`, and `watermarkPdf()` |
 
 ---

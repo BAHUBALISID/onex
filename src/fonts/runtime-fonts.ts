@@ -26,6 +26,27 @@ export const BUNDLED_FONTS: BundledFont[] = [
     unicodeRange: 'U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF, U+A830-A839',
   },
   {
+    file: 'NotoSansBengali-Regular.ttf',
+    family: 'Noto Sans Bengali',
+    weight: 400,
+    style: 'normal',
+    unicodeRange: 'U+0980-09FF, U+0964-0965',
+  },
+  {
+    file: 'NotoSansTamil-Regular.ttf',
+    family: 'Noto Sans Tamil',
+    weight: 400,
+    style: 'normal',
+    unicodeRange: 'U+0B80-0BFF, U+0964-0965',
+  },
+  {
+    file: 'NotoSansArabic-Regular.ttf',
+    family: 'Noto Sans Arabic',
+    weight: 400,
+    style: 'normal',
+    unicodeRange: 'U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF',
+  },
+  {
     file: 'NotoSans-Regular.ttf',
     family: 'ONEX Rupee',
     weight: 400,
@@ -55,7 +76,7 @@ export const BUNDLED_FONTS: BundledFont[] = [
   },
 ];
 
-const DEVANAGARI_OR_RUPEE_RE = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF\u20B9]/;
+const MULTISCRIPT_OR_RUPEE_RE = /[\u0590-\u08FF\u0900-\u0DFF\u1CD0-\u1CFF\u20B9\uA830-\uA839\uA8E0-\uA8FF\uFB1D-\uFEFF]/;
 
 function fontsDir(): string {
   const here =
@@ -127,13 +148,16 @@ export function buildFontInjectionCss(
 
 export function buildFallbackStackScript(): string {
   return `(function () {
-  var DEVA = "'Noto Sans Devanagari'", RUPEE = "'ONEX Rupee'", LATIN = "'Noto Sans'";
+  var INDIC = ["'Noto Sans Devanagari'", "'Noto Sans Bengali'", "'Noto Sans Tamil'", "'Noto Sans Arabic'"];
+  var RUPEE = "'ONEX Rupee'", LATIN = "'Noto Sans'";
+  var RTL_RE = /[\\u0590-\\u08FF\\uFB1D-\\uFEFF]/;
   var GENERIC = {
     'sans-serif': true, 'serif': true, 'monospace': true, 'system-ui': true,
     '-apple-system': true, 'blinkmacsystemfont': true, 'segoe ui': true,
     'roboto': true, 'arial': true, 'helvetica': true, 'helvetica neue': true,
     'liberation sans': true, 'dejavu sans': true, 'freesans': true
   };
+  var INJECTED_HEAD = INDIC.concat([RUPEE]);
   function insertFallbacks(stack) {
     var parts = stack ? stack.split(',') : [];
     var out = [];
@@ -145,20 +169,33 @@ export function buildFallbackStackScript(): string {
       var unquoted = raw.replace(/^['"]|['"]$/g, '').toLowerCase();
       if (unquoted === 'noto sans') hasLatin = true;
       if (!inserted && GENERIC[unquoted]) {
-        out.push(DEVA, RUPEE);
+        for (var k = 0; k < INJECTED_HEAD.length; k++) out.push(INJECTED_HEAD[k]);
         inserted = true;
       }
       out.push(raw);
     }
-    if (!inserted) out.push(DEVA, RUPEE);
+    if (!inserted) {
+      for (var k2 = 0; k2 < INJECTED_HEAD.length; k2++) out.push(INJECTED_HEAD[k2]);
+    }
     if (!hasLatin) out.push(LATIN);
     return out.join(', ');
   }
   function apply(node) {
     var cs = getComputedStyle(node);
     var stack = cs.fontFamily || '';
-    if (stack.indexOf('ONEX Rupee') !== -1) return;
-    node.style.fontFamily = insertFallbacks(stack);
+    if (stack.indexOf('ONEX Rupee') === -1) {
+      node.style.fontFamily = insertFallbacks(stack);
+    }
+    if (!node.getAttribute('dir')) {
+      for (var i = 0; i < node.childNodes.length; i++) {
+        var child = node.childNodes[i];
+        if (child.nodeType === 3 && RTL_RE.test(child.nodeValue || '')) {
+          node.style.unicodeBidi = 'plaintext';
+          if (cs.direction !== 'rtl') node.setAttribute('dir', 'auto');
+          break;
+        }
+      }
+    }
   }
   function applyTree(root) {
     if (root.tagName === 'SCRIPT' || root.tagName === 'STYLE') return;
@@ -182,6 +219,10 @@ export function buildFallbackStackScript(): string {
 })();`;
 }
 
+export function needsFontFallback(html: string): boolean {
+  return MULTISCRIPT_OR_RUPEE_RE.test(html);
+}
+
 export function needsDevanagariFallback(html: string): boolean {
-  return DEVANAGARI_OR_RUPEE_RE.test(html);
+  return needsFontFallback(html);
 }

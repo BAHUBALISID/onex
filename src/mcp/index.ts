@@ -5,14 +5,25 @@ import {
   ONEX,
   ONEXEngine,
   VERSION,
+  chanakyaToUnicode,
+  enforcePdfA,
+  extractInvoiceData,
   extractPages,
+  extractTables,
   extractText,
   inspectPdf,
+  inspectScanQuality,
+  krutiDevToUnicode,
   mergePdfs,
+  normalizeLegacyIndicHtml,
   optimizePdf,
   splitPdf,
+  validatePdfA,
+  verifyPdfSignatures,
   watermarkPdf,
+  type LegacyFontEncoding,
   type OptimizationLevel,
+  type PdfALevel,
   type RenderOptions,
   type WatermarkOptions,
 } from '../index.js';
@@ -140,6 +151,66 @@ const TOOLS = [
         fontSize: { type: 'number' },
         angle: { type: 'number' },
         position: { type: 'string', enum: ['diagonal', 'center', 'top', 'bottom'] },
+      },
+    },
+  },
+  {
+    name: 'onex_extract_tables',
+    description: 'Extract structured multi-page tables or invoice/PO fields and GSTINs from a PDF.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+        invoice: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'onex_inspect_scan',
+    description: 'Analyze scanned vs searchable PDF pages, estimated DPI, blurry low-res pages, and 200 KB readiness.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'onex_verify_signatures',
+    description: 'Cryptographically verify PDF PKCS#7 / DSC / Aadhaar e-Sign signatures and detect post-sign tampering.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'onex_pdfa',
+    description: 'Validate or enforce PDF/A-1b / PDF/A-2b archival compliance on a PDF.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+        outputPath: { type: 'string' },
+        action: { type: 'string', enum: ['validate', 'enforce'] },
+        level: { type: 'string', enum: ['PDF/A-1b', 'PDF/A-2b'] },
+      },
+    },
+  },
+  {
+    name: 'onex_convert_legacy',
+    description: 'Convert Kruti Dev 010 or Chanakya legacy Hindi strings/HTML to NFC Unicode UTF-8.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' },
+        html: { type: 'string' },
+        encoding: { type: 'string', enum: ['auto', 'krutidev', 'chanakya'] },
       },
     },
   },
@@ -275,9 +346,56 @@ async function executeTool(name: string, args: Record<string, unknown>, ctx: Mcp
         fontSize: typeof args.fontSize === 'number' ? args.fontSize : undefined,
         angle: typeof args.angle === 'number' ? args.angle : undefined,
         position: typeof args.position === 'string' ? (args.position as WatermarkOptions['position']) : undefined,
+        allowModifySigned: args.allowModifySigned === true,
       });
       const saved = await writeConfinedOutput(String(args.outputPath), bytes, ctx.security);
       return { savedPath: saved, byteLength: bytes.length };
+    }
+
+    case 'onex_extract_tables': {
+      const buf = await readConfinedInput(args, ctx.security);
+      if (args.invoice === true) return extractInvoiceData(buf);
+      return { tables: extractTables(buf) };
+    }
+
+    case 'onex_inspect_scan': {
+      const buf = await readConfinedInput(args, ctx.security);
+      return inspectScanQuality(buf);
+    }
+
+    case 'onex_verify_signatures': {
+      const buf = await readConfinedInput(args, ctx.security);
+      return verifyPdfSignatures(buf);
+    }
+
+    case 'onex_pdfa': {
+      const buf = await readConfinedInput(args, ctx.security);
+      const level = (args.level === 'PDF/A-1b' ? 'PDF/A-1b' : 'PDF/A-2b') as PdfALevel;
+      if (args.action === 'enforce') {
+        const res = enforcePdfA(buf, {
+          level,
+          allowModifySigned: args.allowModifySigned === true,
+        });
+        if (typeof args.outputPath === 'string' && args.outputPath.trim()) {
+          const savedPath = await writeConfinedOutput(args.outputPath, res.bytes, ctx.security);
+          return { savedPath, validation: res.validation, strippedActions: res.strippedActions };
+        }
+        return {
+          pdfBase64: res.bytes.toString('base64'),
+          validation: res.validation,
+          strippedActions: res.strippedActions,
+        };
+      }
+      return validatePdfA(buf, level);
+    }
+
+    case 'onex_convert_legacy': {
+      const enc = (args.encoding === 'krutidev' || args.encoding === 'chanakya' ? args.encoding : 'auto') as LegacyFontEncoding;
+      if (typeof args.html === 'string') return { html: normalizeLegacyIndicHtml(args.html, enc) };
+      if (typeof args.text === 'string') {
+        return { text: enc === 'chanakya' ? chanakyaToUnicode(args.text) : krutiDevToUnicode(args.text) };
+      }
+      throw new Error('Provide "text" or "html"');
     }
 
     default:

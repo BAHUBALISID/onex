@@ -428,7 +428,7 @@ function parseXrefTable(lex: Lexer, entries: Map<number, XrefEntry>): PdfDict | 
       const gen = parseInt(row.slice(11, 16), 10);
       const type = row[17];
       lex.pos = rowStart + 20;
-      if (type === 'n' && off > 0) {
+      if (type === 'n' && off > 0 && !entries.has(start + i)) {
         entries.set(start + i, { num: start + i, gen, offset: off });
       }
     }
@@ -469,9 +469,9 @@ function parseXrefStreamEntries(data: Buffer, d: PdfDict, entries: Map<number, X
       const f2 = readUIntBE(data, p + w[0], w[1]);
       const f3 = readUIntBE(data, p + w[0] + w[1], w[2]);
       p += rowLen;
-      if (type === 1 && f2 > 0) {
+      if (type === 1 && f2 > 0 && !entries.has(start + i)) {
         entries.set(start + i, { num: start + i, gen: 0, offset: f2 });
-      } else if (type === 2) {
+      } else if (type === 2 && !entries.has(start + i)) {
         entries.set(start + i, { num: start + i, gen: 0, objStmNum: f2, objStmIdx: f3 });
       }
     }
@@ -489,15 +489,22 @@ function readXref(buf: Buffer, pos: number): XrefIndex {
     const tok = lex.readToken();
     if (process.env.ONEX_DEBUG) console.error(`[onex:readXref] pos=${pos} tok=${JSON.stringify(tok)} entries=${entries.size}`);
     if (tok === 'xref') {
-      parseXrefTable(lex, entries);
-      const xrefStm = trailer.map.get('XRefStm');
-      if (typeof xrefStm === 'number' && !hybridChecked) {
-        const hybrid = readXref(buf, xrefStm);
+      const td = parseXrefTable(lex, entries);
+      let stepXrefStm: unknown;
+      let stepPrev: unknown;
+      if (td) {
+        for (const [k, v] of td.map) {
+          if (!trailer.map.has(k)) trailer.map.set(k, v);
+        }
+        stepXrefStm = td.map.get('XRefStm');
+        stepPrev = td.map.get('Prev');
+      }
+      if (typeof stepXrefStm === 'number' && !hybridChecked) {
+        const hybrid = readXref(buf, stepXrefStm);
         for (const [n, e] of hybrid.entries) if (!entries.has(n)) entries.set(n, e);
         hybridChecked = true;
       }
-      const prev = trailer.map.get('Prev');
-      pos = typeof prev === 'number' ? prev : -1;
+      pos = typeof stepPrev === 'number' ? stepPrev : -1;
     } else if (tok !== null && /^\d+$/.test(tok)) {
       lex.pos = pos;
       const numTok = lex.readToken();
@@ -511,7 +518,9 @@ function readXref(buf: Buffer, pos: number): XrefIndex {
       const data = decodeStream(obj.raw, obj.dict);
       parseXrefStreamEntries(data, obj.dict, entries);
       for (const [k, v] of obj.dict.map) {
-        if (k === 'Root' || k === 'Info' || k === 'Size' || k === 'ID' || k === 'Encrypt') trailer.map.set(k, v);
+        if ((k === 'Root' || k === 'Info' || k === 'Size' || k === 'ID' || k === 'Encrypt') && !trailer.map.has(k)) {
+          trailer.map.set(k, v);
+        }
       }
       const prev = obj.dict.map.get('Prev');
       pos = typeof prev === 'number' ? prev : -1;
@@ -567,9 +576,9 @@ export function parsePdf(buf: Buffer): ParsedPdf {
   if (buf.length < 8 || buf.toString('latin1', 0, 5) !== '%PDF-') {
     throw new PdfFormatError('Not a PDF file (missing %PDF- header)');
   }
-  const tail = buf.subarray(Math.max(0, buf.length - 2048)).toString('latin1');
-  const sxMatch = tail.match(/startxref\s+(\d+)/);
-  let xrefPos = sxMatch ? parseInt(sxMatch[1], 10) : -1;
+  const tail = buf.subarray(Math.max(0, buf.length - 4096)).toString('latin1');
+  const sxMatches = [...tail.matchAll(/startxref\s+(\d+)/g)];
+  let xrefPos = sxMatches.length > 0 ? parseInt(sxMatches[sxMatches.length - 1][1], 10) : -1;
   if (xrefPos < 0 || xrefPos >= buf.length) {
     const idx = buf.indexOf(Buffer.from('xref'), 0);
     if (idx >= 0) xrefPos = idx;

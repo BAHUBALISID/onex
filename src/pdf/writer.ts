@@ -83,6 +83,8 @@ const OBJSTM_MAX = 100;
 
 export interface WriteOptions {
   objectStreams?: boolean;
+  classicXref?: boolean;
+  pdfVersion?: string;
   compressionLevel?: number;
 }
 
@@ -92,7 +94,9 @@ export interface WriteResult {
 }
 
 export function writePdf(parsed: ParsedPdf, opts: WriteOptions = {}): WriteResult {
-  const useObjStm = opts.objectStreams !== false;
+  const classicXref = opts.classicXref === true;
+  const useObjStm = !classicXref && opts.objectStreams !== false;
+  const pdfVersion = opts.pdfVersion ?? (classicXref ? '1.4' : '1.7');
   const level = opts.compressionLevel ?? 6;
   const chunks: Buffer[] = [];
   let pos = 0;
@@ -102,7 +106,7 @@ export function writePdf(parsed: ParsedPdf, opts: WriteOptions = {}): WriteResul
     pos += b.length;
   };
 
-  push('%PDF-1.7\n');
+  push(`%PDF-${pdfVersion}\n`);
   push('%\xc7\xec\x8f\xa2\n');
 
   const all = [...parsed.objects.values()].filter((o) => o.object !== null);
@@ -164,6 +168,30 @@ export function writePdf(parsed: ParsedPdf, opts: WriteOptions = {}): WriteResul
   }
 
   const size = nextNum;
+  if (classicXref) {
+    const xrefOffset = pos;
+    push(`xref\n0 ${size}\n`);
+    push('0000000000 65535 f \n');
+    for (let num = 1; num < size; num++) {
+      const off = offsets.get(num);
+      if (off !== undefined && off > 0) {
+        push(`${String(off).padStart(10, '0')} 00000 n \n`);
+      } else {
+        push('0000000000 65535 f \n');
+      }
+    }
+    const trailerParts: string[] = [`/Size ${size}`];
+    const root = parsed.trailer.map.get('Root');
+    if (root !== undefined) trailerParts.push('/Root ' + serializeObject(root));
+    const info = parsed.trailer.map.get('Info');
+    if (info !== undefined) trailerParts.push('/Info ' + serializeObject(info));
+    push(`trailer\n<< ${trailerParts.join(' ')} >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+    return {
+      bytes: Buffer.concat(chunks),
+      objectCount: size - 1,
+    };
+  }
+
   const rows: Buffer[] = [];
   for (let num = 0; num < size; num++) {
     const row = Buffer.alloc(7);
@@ -228,6 +256,29 @@ export function isPassthroughFilter(stm: PdfStream): boolean {
 }
 
 function serializeStream(stm: PdfStream, level: number): Buffer {
+  const stmType = stm.dict.map.get('Type');
+  if (isName(stmType) && stmType.name === 'Metadata') {
+    let rawMeta = stm.raw;
+    if (stm.dict.map.has('Filter')) {
+      try {
+        rawMeta = decodeStream(stm.raw, stm.dict);
+      } catch {
+      }
+    }
+    const parts: string[] = [];
+    for (const [k, v] of stm.dict.map) {
+      if (k === 'Length' || k === 'Filter' || k === 'DecodeParms') continue;
+      parts.push('/' + escapeName(k) + ' ' + serializeObject(v));
+    }
+    parts.push(`/Length ${rawMeta.length}`);
+    const head = '<< ' + parts.join(' ') + ' >>\nstream\n';
+    return Buffer.concat([
+      Buffer.from(head, 'latin1'),
+      rawMeta,
+      Buffer.from('\nendstream', 'latin1'),
+    ]);
+  }
+
   if (isPassthroughFilter(stm)) {
     const parts: string[] = [];
     for (const [k, v] of stm.dict.map) {

@@ -13,6 +13,12 @@ const BOOLEAN_FLAGS = new Set([
   'single-page',
   'json',
   'allow-file-access',
+  'report',
+  'page-numbers',
+  'grayscale',
+  'invoice',
+  'enforce',
+  'allow-modify-signed',
 ]);
 
 interface ParsedArgs {
@@ -63,8 +69,15 @@ Usage:
   onex render <input.html> <output.pdf> [--optimize none|fast|balanced|maximum]
                                       [--format A4|A3|A5|Letter|Legal|Tabloid|80mm|58mm]
                                       [--landscape] [--no-background] [--timeout <ms>]
-                                      [--single-page]
+                                      [--single-page] [--report] [--page-numbers]
+                                      [--max-bytes <bytes>] [--grayscale]
+                                      [--pdfa PDF/A-1b|PDF/A-2b]
   onex inspect <file.pdf>
+  onex tables <file.pdf> [--invoice]
+  onex scan-quality <file.pdf>
+  onex verify-signatures <file.pdf>
+  onex pdfa <in.pdf> [<out.pdf>] [--level PDF/A-1b|PDF/A-2b] [--enforce]
+  onex convert-legacy <text|in.html> [--encoding auto|krutidev|chanakya]
   onex optimize <in.pdf> <out.pdf> [--level none|fast|balanced|maximum]
   onex validate <file.pdf>
   onex merge <out.pdf> <in1.pdf> <in2.pdf> [...] [--title "..."]
@@ -136,6 +149,9 @@ async function main(): Promise<number> {
       }
       const timeoutFlag = flags.get('timeout');
       const timeoutMs = typeof timeoutFlag === 'string' ? Number(timeoutFlag) : undefined;
+      const maxBytesFlag = flags.get('max-bytes');
+      const maxBytes = typeof maxBytesFlag === 'string' ? Number(maxBytesFlag) : undefined;
+      const pdfaFlag = typeof flags.get('pdfa') === 'string' ? String(flags.get('pdfa')) : undefined;
       const engine = await ONEXEngine.launch({ security: timeoutMs ? { timeoutMs } : undefined });
       try {
         const doc = await engine.createDocument();
@@ -146,6 +162,11 @@ async function main(): Promise<number> {
           landscape: flags.get('landscape') === true,
           printBackground: flags.get('no-background') !== true,
           singlePage: flags.get('single-page') === true ? true : undefined,
+          reportMode: flags.get('report') === true ? true : undefined,
+          pageNumbers: flags.get('page-numbers') === true ? true : undefined,
+          grayscaleImages: flags.get('grayscale') === true ? true : undefined,
+          maxBytes: maxBytes && Number.isFinite(maxBytes) ? maxBytes : undefined,
+          pdfA: pdfaFlag === 'PDF/A-1b' || pdfaFlag === 'PDF/A-2b' ? pdfaFlag : undefined,
         });
         const report = await doc.inspect();
         const opt = report.optimization;
@@ -207,7 +228,10 @@ async function main(): Promise<number> {
         process.stderr.write(`Unknown level: ${level}\n`);
         return EXIT_USAGE;
       }
-      const { bytes: out, report } = optimizePdf(bytes, { level: level as 'balanced' });
+      const { bytes: out, report } = optimizePdf(bytes, {
+        level: level as 'balanced',
+        allowModifySigned: flags.get('allow-modify-signed') === true,
+      });
       await writeFile(resolve(positional[1]), out);
       process.stdout.write(
         `${positional[0]} -> ${positional[1]}: ${report.originalBytes} -> ${report.optimizedBytes} bytes ` +
@@ -226,7 +250,10 @@ async function main(): Promise<number> {
       const { mergePdfs } = await import('./merge/index.js');
       const inputs = await Promise.all(inFiles.map((f) => readFile(resolve(f))));
       const title = typeof flags.get('title') === 'string' ? String(flags.get('title')) : undefined;
-      const res = mergePdfs(inputs, { title });
+      const res = mergePdfs(inputs, {
+        title,
+        allowModifySigned: flags.get('allow-modify-signed') === true,
+      });
       await writeFile(resolve(outFile), res.bytes);
       process.stdout.write(
         `merged ${res.documentCount} files -> ${outFile}: ${res.pageCount} pages, ${res.bytes.length} bytes ` +
@@ -265,7 +292,9 @@ async function main(): Promise<number> {
       }
       const { extractPages } = await import('./merge/index.js');
       const buf = await readFile(resolve(positional[0]));
-      const res = extractPages(buf, pages);
+      const res = extractPages(buf, pages, {
+        allowModifySigned: flags.get('allow-modify-signed') === true,
+      });
       await writeFile(resolve(positional[1]), res.bytes);
       process.stdout.write(`extracted ${res.pageCount} page(s) -> ${positional[1]} (${res.bytes.length} bytes)\n`);
       return EXIT_OK;
@@ -287,7 +316,14 @@ async function main(): Promise<number> {
       const angle = typeof flags.get('angle') === 'string' ? Number(flags.get('angle')) : undefined;
       const fontSize = typeof flags.get('font-size') === 'string' ? Number(flags.get('font-size')) : undefined;
       const position = typeof flags.get('position') === 'string' ? (String(flags.get('position')) as 'diagonal') : undefined;
-      const out = watermarkPdf(buf, { text, opacity, angle, fontSize, position });
+      const out = watermarkPdf(buf, {
+        text,
+        opacity,
+        angle,
+        fontSize,
+        position,
+        allowModifySigned: flags.get('allow-modify-signed') === true,
+      });
       await writeFile(resolve(positional[1]), out);
       process.stdout.write(`watermarked ${positional[0]} -> ${positional[1]} (${out.length} bytes)\n`);
       return EXIT_OK;
@@ -307,6 +343,84 @@ async function main(): Promise<number> {
       }
       process.stdout.write(result.valid ? 'valid\n' : `invalid (${result.errors} errors, ${result.warnings} warnings)\n`);
       return result.valid ? EXIT_OK : EXIT_ERROR;
+    }
+
+    case 'tables': {
+      if (positional.length < 1) {
+        process.stderr.write('tables requires <file.pdf> [--invoice]\n');
+        return EXIT_USAGE;
+      }
+      const { extractTables, extractInvoiceData } = await import('./extract/tables.js');
+      const bytes = await readFile(resolve(positional[0]));
+      const out = flags.get('invoice') === true ? extractInvoiceData(bytes) : extractTables(bytes);
+      process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+      return EXIT_OK;
+    }
+
+    case 'scan-quality': {
+      if (positional.length < 1) {
+        process.stderr.write('scan-quality requires <file.pdf>\n');
+        return EXIT_USAGE;
+      }
+      const { inspectScanQuality } = await import('./inspect/index.js');
+      const bytes = await readFile(resolve(positional[0]));
+      process.stdout.write(JSON.stringify(inspectScanQuality(bytes), null, 2) + '\n');
+      return EXIT_OK;
+    }
+
+    case 'verify-signatures': {
+      if (positional.length < 1) {
+        process.stderr.write('verify-signatures requires <file.pdf>\n');
+        return EXIT_USAGE;
+      }
+      const { verifyPdfSignatures } = await import('./compliance/index.js');
+      const bytes = await readFile(resolve(positional[0]));
+      const res = verifyPdfSignatures(bytes);
+      process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      return res.signed && !res.allValid ? EXIT_ERROR : EXIT_OK;
+    }
+
+    case 'pdfa': {
+      if (positional.length < 1) {
+        process.stderr.write('pdfa requires <in.pdf> [<out.pdf>] [--level PDF/A-1b|PDF/A-2b] [--enforce]\n');
+        return EXIT_USAGE;
+      }
+      const { validatePdfA, enforcePdfA } = await import('./compliance/index.js');
+      const bytes = await readFile(resolve(positional[0]));
+      const level = flags.get('level') === 'PDF/A-1b' ? 'PDF/A-1b' : 'PDF/A-2b';
+      if (flags.get('enforce') === true || positional.length >= 2) {
+        const res = enforcePdfA(bytes, {
+          level,
+          allowModifySigned: flags.get('allow-modify-signed') === true,
+        });
+        if (positional[1]) {
+          await writeFile(resolve(positional[1]), res.bytes);
+        }
+        process.stdout.write(JSON.stringify(res.validation, null, 2) + '\n');
+        return res.validation.compliant ? EXIT_OK : EXIT_ERROR;
+      }
+      const val = validatePdfA(bytes, level);
+      process.stdout.write(JSON.stringify(val, null, 2) + '\n');
+      return val.compliant ? EXIT_OK : EXIT_ERROR;
+    }
+
+    case 'convert-legacy': {
+      if (positional.length < 1) {
+        process.stderr.write('convert-legacy requires <text-or-file> [--encoding auto|krutidev|chanakya]\n');
+        return EXIT_USAGE;
+      }
+      const { krutiDevToUnicode, chanakyaToUnicode, normalizeLegacyIndicHtml } = await import('./unicode/legacy-indic.js');
+      const encRaw = String(flags.get('encoding') ?? 'auto');
+      const target = positional[0];
+      if (target.endsWith('.html') || target.endsWith('.htm')) {
+        const html = await readFile(resolve(target), 'utf8');
+        const out = normalizeLegacyIndicHtml(html, encRaw === 'krutidev' || encRaw === 'chanakya' ? encRaw : 'auto');
+        process.stdout.write(out);
+      } else {
+        const converted = encRaw === 'chanakya' ? chanakyaToUnicode(target) : krutiDevToUnicode(target);
+        process.stdout.write(converted + '\n');
+      }
+      return EXIT_OK;
     }
 
     case 'fonts': {

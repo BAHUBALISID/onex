@@ -669,4 +669,121 @@ export function validatePdf(input: Buffer | ParsedPdf): ValidationResult {
   return { valid: errors === 0, errors, warnings, issues };
 }
 
+export interface ScanPageQuality {
+  page: number;
+  textChars: number;
+  imageCount: number;
+  estimatedDpi: number | null;
+  lowResolution: boolean;
+  oversizedImageBytes: number;
+}
+
+export interface ScanQualityReport {
+  classification: 'searchable' | 'scanned' | 'hybrid' | 'empty';
+  pageCount: number;
+  fileSizeBytes: number;
+  under200Kb: boolean;
+  averageDpi: number | null;
+  pages: ScanPageQuality[];
+  warnings: string[];
+}
+
+export function inspectScanQuality(input: Buffer | ParsedPdf): ScanQualityReport {
+  const parsed = Buffer.isBuffer(input) ? parsePdf(input) : input;
+  const info = inspectPdf(parsed);
+  const root = deref(parsed, parsed.trailer.map.get('Root'));
+  const catalog = isDict(root) ? root : dict({});
+  const pagesRoot = deref(parsed, catalog.map.get('Pages'));
+  const pageDicts: PdfDict[] = [];
+  if (isDict(pagesRoot)) {
+    collectLeafPages(parsed, pagesRoot, pageDicts, 0);
+  }
+
+  const pageReports: ScanPageQuality[] = [];
+  const dpis: number[] = [];
+  const warnings: string[] = [];
+
+  for (let i = 0; i < pageDicts.length; i++) {
+    const pDict = pageDicts[i];
+    const meta = info.pages[i];
+    const widthPt = meta?.width ?? 595;
+    const heightPt = meta?.height ?? 842;
+    const txt = extractPageText(parsed, pDict);
+    const textChars = txt.replace(/\s+/g, '').length;
+
+    const imgs: ImageEntry[] = [];
+    const res = deref(parsed, pDict.map.get('Resources'));
+    if (isDict(res)) {
+      const dummyFonts: FontEntry[] = [];
+      collectResources(parsed, res, dummyFonts, imgs);
+    }
+
+    let minDpi: number | null = null;
+    let oversizedBytes = 0;
+    for (const im of imgs) {
+      if (im.width > 0 && im.height > 0) {
+        const dpiX = im.width / Math.max(1, widthPt / 72);
+        const dpiY = im.height / Math.max(1, heightPt / 72);
+        const est = Math.round(Math.min(dpiX, dpiY));
+        minDpi = minDpi === null ? est : Math.min(minDpi, est);
+      }
+      if (im.bytes > 300 * 1024 || (im.filter === 'FlateDecode' && im.bytes > 100 * 1024)) {
+        oversizedBytes += im.bytes;
+      }
+    }
+
+    const lowRes = minDpi !== null && minDpi < 150;
+    if (minDpi !== null) dpis.push(minDpi);
+    if (lowRes) {
+      warnings.push(`Page ${i + 1}: low estimated scan DPI (${minDpi} DPI < 150 DPI); text may be blurry`);
+    }
+    if (oversizedBytes > 0) {
+      warnings.push(`Page ${i + 1}: large uncompressed/heavy image streams (${Math.round(oversizedBytes / 1024)} KB)`);
+    }
+
+    pageReports.push({
+      page: i + 1,
+      textChars,
+      imageCount: imgs.length,
+      estimatedDpi: minDpi,
+      lowResolution: lowRes,
+      oversizedImageBytes: oversizedBytes,
+    });
+  }
+
+  const totalText = pageReports.reduce((s, p) => s + p.textChars, 0);
+  const totalImages = pageReports.reduce((s, p) => s + p.imageCount, 0);
+  let classification: ScanQualityReport['classification'] = 'empty';
+  if (totalText >= 20 && totalImages === 0) classification = 'searchable';
+  else if (totalText < 20 && totalImages > 0) classification = 'scanned';
+  else if (totalText >= 20 && totalImages > 0) classification = 'hybrid';
+
+  if (parsed.bytes.length > 200 * 1024) {
+    warnings.push(`File size (${Math.round(parsed.bytes.length / 1024)} KB) exceeds 200 KB GovTech upload target`);
+  }
+
+  const averageDpi = dpis.length > 0 ? Math.round(dpis.reduce((a, b) => a + b, 0) / dpis.length) : null;
+
+  return {
+    classification,
+    pageCount: pageReports.length,
+    fileSizeBytes: parsed.bytes.length,
+    under200Kb: parsed.bytes.length <= 200 * 1024,
+    averageDpi,
+    pages: pageReports,
+    warnings,
+  };
+}
+
 export { parsePdf, decodeStream, deref, getStreamData };
+export {
+  extractPositionedText,
+  extractTables,
+  extractInvoiceData,
+  isValidGstin,
+  type PositionedTextRun,
+  type ExtractedTable,
+  type TableExtractionOptions,
+  type ExtractedInvoiceItem,
+  type ExtractedInvoiceData,
+} from '../extract/tables.js';

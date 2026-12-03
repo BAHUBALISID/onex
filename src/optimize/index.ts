@@ -14,6 +14,7 @@ import {
 } from '../pdf/objects.js';
 import { parsePdf, decodeStream } from '../pdf/parser.js';
 import { writePdf, serializeObject } from '../pdf/writer.js';
+import { assertNotSignedForMutation } from '../pdf/signature-guard.js';
 
 export type OptimizationLevel = 'none' | 'fast' | 'balanced' | 'maximum';
 
@@ -21,6 +22,7 @@ export interface OptimizeOptions {
   level?: OptimizationLevel;
   stripInfo?: boolean;
   stripMetadata?: boolean;
+  allowModifySigned?: boolean;
 }
 
 export interface OptimizeReport {
@@ -134,6 +136,7 @@ export function optimizePdf(
 ): { bytes: Buffer; report: OptimizeReport } {
   const level = opts.level ?? 'balanced';
   const parsed = Buffer.isBuffer(input) ? parsePdf(input) : input;
+  assertNotSignedForMutation(parsed, 'optimize PDF', opts.allowModifySigned);
   const originalBytes = parsed.bytes.length;
   const objectsBefore = parsed.objects.size;
 
@@ -205,9 +208,13 @@ export function optimizePdf(
         }
       }
       for (const [, o] of kept) {
-        if (isDict(o.object) && o.object.map.has('Metadata')) {
+        if (isDict(o.object) && (o.object.map.has('Metadata') || (level === 'maximum' && (o.object.map.has('Thumb') || o.object.map.has('PieceInfo'))))) {
           const m = new Map(o.object.map);
           m.delete('Metadata');
+          if (level === 'maximum') {
+            m.delete('Thumb');
+            m.delete('PieceInfo');
+          }
           kept.set(o.num, { ...o, object: dict(m) });
         }
       }
