@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ONEX PDF Engine — Architecture, Deep Analysis & Compliance Handbook</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">OX</span>
+      <span>ONEX PDF Engine</span>
+    </div>
+    <nav class="topbar-links">
+      <a href="https://github.com/BAHUBALISID/onex">GitHub</a>
+      <a href="https://github.com/BAHUBALISID/onex/wiki">Wiki</a>
+      <a href="https://www.npmjs.com/package/onex-pdf">npm</a>
+      <button id="menu-toggle" class="menu-btn" type="button">Menu</button>
+    </nav>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar">
+      <div class="search-wrap">
+        <input id="doc-search" class="search-input" type="search" placeholder="Filter sections, modules, APIs..." />
+      </div>
+
+      <div class="nav-group-title">Overview</div>
+      <ul class="nav-list">
+        <li><a href="#executive-summary">1. Executive Summary</a></li>
+        <li><a href="#architecture">2. Architecture & System Map</a></li>
+        <li><a href="#render-pipeline">2.2 Render Pipeline Gauntlet</a></li>
+        <li><a href="#lifecycles">2.3 One-Shot vs Live Session</a></li>
+        <li><a href="#surfaces">2.4 Four Delivery Surfaces</a></li>
+      </ul>
+
+      <div class="nav-group-title">Module Deep Dive</div>
+      <ul class="nav-list">
+        <li><a href="#core-engine">3.1 Core Engine & Crash Recovery</a></li>
+        <li><a href="#render-media">3.2 Media, Receipts & Byte Budgets</a></li>
+        <li><a href="#unicode-indic">3.3 Unicode 16 & Legacy Indic</a></li>
+        <li><a href="#font-system">3.4 Font Parser & Runtime Injection</a></li>
+        <li><a href="#pdf-core">3.5 Parser, Writer & Signature Guard</a></li>
+        <li><a href="#optimizer">3.6 Four-Level Optimizer</a></li>
+        <li><a href="#toolkit">3.7 Merge, Split & Watermark</a></li>
+        <li><a href="#compliance">3.8 Verification & PDF/A Suite</a></li>
+        <li><a href="#extraction">3.9 Text, Tables & GSTIN Extract</a></li>
+        <li><a href="#security-core">3.10 Fail-Closed SSRF & Path Security</a></li>
+        <li><a href="#frontends">3.11 HTTP, MCP, CLI & Puppeteer</a></li>
+      </ul>
+
+      <div class="nav-group-title">Assessment & Shipped Capabilities</div>
+      <ul class="nav-list">
+        <li><a href="#assessment">4. Strengths & Honest Gaps</a></li>
+        <li><a href="#feature-sign">5.1 signPdf() PAdES Suite</a></li>
+        <li><a href="#feature-redact">5.2 redactPdf() Self-Verified</a></li>
+        <li><a href="#feature-diff">5.3 diffPdfs() & Redline PDF</a></li>
+        <li><a href="#feature-verified">5.4 renderVerified() Loop</a></li>
+        <li><a href="#feature-einvoice">5.5 PDF/A-3b & E-Invoice Pack</a></li>
+        <li><a href="#roadmap">6. Roadmap & Delivery Order</a></li>
+        <li><a href="#sources">Appendix: Market Sources</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="hero">
+        <div class="hero-kicker">Code Analysis Report &amp; Architecture Handbook</div>
+        <h1>ONEX PDF Engine</h1>
+        <p class="hero-sub">
+          Complete engineering walkthrough of ONEX: Chromium rendering paired with a zero-dependency TypeScript PDF byte engine, hardened for Indian SaaS, ERP, and Government compliance workflows.
+        </p>
+        <div class="hero-meta">
+          <div><strong>Repository:</strong> <a href="https://github.com/BAHUBALISID/onex">github.com/BAHUBALISID/onex</a></div>
+          <div><strong>Package:</strong> <code>onex-pdf</code> (Apache-2.0, Node &gt;= 18)</div>
+          <div><strong>Codebase:</strong> 15,639 lines TypeScript across 37 modules</div>
+          <div><strong>Subpath Exports:</strong> 11 ESM + CJS bundles · 147 passing tests</div>
+        </div>
+        <div class="pill-row">
+          <span class="pill">Zero Native Addons</span>
+          <span class="pill">Unicode 16 + Legacy Indic</span>
+          <span class="pill">Fail-Closed SSRF Matrix</span>
+          <span class="pill new">Shipped: signPdf()</span>
+          <span class="pill new">Shipped: redactPdf()</span>
+          <span class="pill new">Shipped: diffPdfs()</span>
+          <span class="pill new">Shipped: renderVerified()</span>
+          <span class="pill new">Shipped: PDF/A-3b E-Invoice</span>
+        </div>
+      </div>
+
+      <section id="executive-summary">
+        <h2>1. Executive Summary</h2>
+        <p>
+          Most Node PDF tools pick one lane and ignore the other side of the problem. Wrappers around Puppeteer print HTML reasonably well, then leave you stranded the moment you need to strip tracking bytes, merge 20 files without duplicating embedded fonts, validate a PKCS#7 signature, or pull tabular line items back out of a vendor bill. Conversely, pure JavaScript PDF writers let you assemble pages by coordinate, yet break completely on Hindi conjuncts, Bengali matras, Tamil vowel ordering, Arabic right-to-left shaping, or modern CSS Grid invoices.
+        </p>
+        <p>
+          ONEX bridges both worlds in one package. The top half drives Chromium through <code>playwright-core</code> with automatic font discovery, multi-pass byte budgets, and table pagination fixes. The bottom half is a pure TypeScript PDF engine written without C++ bindings or WebAssembly binaries: it parses streams, packs object streams, deduplicates resources by semantic SHA-256 hash, validates PDF/A compliance, extracts invoice geometry, verifies and creates digital signatures, redacts sensitive fields from content streams, and compares PDF versions semantically.
+        </p>
+        <p>
+          What sets this codebase apart in the open-source JavaScript ecosystem is its focus on real Indian commercial and e-governance pain points alongside strict security defaults. Official GSTIN Mod-36 checksum validation, Kruti Dev and Chanakya legacy font decoders, 80mm thermal POS receipts, 200 KB portal size ceilings, fail-closed SSRF translation checks across NAT64 and 6to4 IPv6 gateways, and an explicit error code on every security boundary come together in a single self-contained codebase.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>Original Baseline (v1.3.1 Report)</th>
+                <th>Current Repository Snapshot</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Language &amp; Build</td>
+                <td>TypeScript, ESM + CJS dual build (esbuild), Node &gt;= 18</td>
+                <td>TypeScript, 37 ESM files + 11 CJS bundles (esbuild), Node &gt;= 18</td>
+              </tr>
+              <tr>
+                <td>Source Size</td>
+                <td>11,178 lines TypeScript across 30 files</td>
+                <td>15,639 lines TypeScript across 37 files in <code>src/</code></td>
+              </tr>
+              <tr>
+                <td>Core Engine File</td>
+                <td><code>src/index.ts</code> (1,846 lines)</td>
+                <td><code>src/index.ts</code> (2,097 lines) + dedicated compliance &amp; redact modules</td>
+              </tr>
+              <tr>
+                <td>Runtime Dependencies</td>
+                <td>1 package: <code>playwright-core</code> (never downloads browsers on install)</td>
+                <td>1 package: <code>playwright-core</code> (0 npm audit vulnerabilities)</td>
+              </tr>
+              <tr>
+                <td>Bundled Fonts</td>
+                <td>7 Noto TTF files (~2.2 MB): Devanagari (R/B), Bengali, Tamil, Arabic, Latin (R/B)</td>
+                <td>7 Noto TTF files bundled and resolved identically across ESM and CJS</td>
+              </tr>
+              <tr>
+                <td>Subpath Exports</td>
+                <td>10 subpath entry points</td>
+                <td>11 subpath entry points (added <code>onex-pdf/redact</code> alongside <code>/compliance</code>)</td>
+              </tr>
+              <tr>
+                <td>HTTP &amp; MCP Surfaces</td>
+                <td>13 HTTP endpoints · 13 MCP tools</td>
+                <td>17 HTTP endpoints (1 health + 16 POST) · 18 stdio MCP tools</td>
+              </tr>
+              <tr>
+                <td>CLI &amp; Tests</td>
+                <td>~20 commands · 12 vitest files (3,422 lines)</td>
+                <td>25 commands · 14 vitest files (4,135 lines, 147 passing tests)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="architecture">
+        <h2>2. Architecture &amp; System Map</h2>
+        <p>
+          The project is organized into three deliberate layers so expensive parts stay out of your critical path until you actually need them:
+        </p>
+        <div class="grid-2">
+          <div class="card">
+            <h4>Zone 1: Rendering Zone</h4>
+            <p>Drives Chromium through Playwright, manages browser crashes via epoch counters, injects missing Noto script fallbacks, re-encodes oversized images within a rendered pixel budget, and produces raw PDF bytes from HTML or live URLs.</p>
+          </div>
+          <div class="card">
+            <h4>Zone 2: Pure-JS PDF Core</h4>
+            <p>Operates strictly on PDF Buffers with zero native libraries. Handles parsing, classical and incremental xref chains, dual-layout serialization, resource deduplication, PKCS#7 signing and verification, true redaction, semantic diffs, and PDF/A enforcement.</p>
+          </div>
+          <div class="card">
+            <h4>Zone 3: Delivery Surfaces</h4>
+            <p>Exposes identical core guarantees over four interfaces: an authenticated HTTP microservice, a path-confined stdio MCP server for AI agents, a multi-command CLI, and a 1-line drop-in Puppeteer facade.</p>
+          </div>
+        </div>
+        <p>
+          Because delivery surfaces rely on a shared lazy-engine controller (<code>src/engine/lazy-engine.ts</code>), pure-JS operations such as <code>onex merge</code>, <code>onex verify-signatures</code>, <code>onex redact</code>, or <code>onex diff</code> never even launch Chromium. Browser startup only happens when HTML rendering enters the picture.
+        </p>
+
+        <div class="chart-card">
+          <div id="loc-chart"></div>
+          <div class="chart-caption">Figure 1: Live source lines of TypeScript across module groups (15,639 lines total). More than 60% of the repository is pure-JS PDF parsing, compliance, redaction, extraction, and verification logic rather than browser glue.</div>
+        </div>
+
+        <h3 id="render-pipeline">2.2 Render Pipeline: The 18-Stage Gauntlet</h3>
+        <p>
+          Every render executes through a deterministic sequence inside <code>renderInternal()</code> in <code>src/index.ts</code> followed by post-processing in <code>toBuffer()</code>. Order matters here because earlier mutations reshape inputs for downstream stages:
+        </p>
+        <ol>
+          <li><strong>Concurrency Gate:</strong> Enters through a semaphore limiter (default 4 parallel renders, queue capacity 100). Saturated queues fail immediately with <code>ONEX_QUEUE_FULL</code>; long waits expire with <code>ONEX_QUEUE_TIMEOUT</code>.</li>
+          <li><strong>Page Acquisition:</strong> Live interactive documents check their pooled page against the engine epoch; one-shot renders spin up a clean isolated browser context so storage and cookies never cross tenants.</li>
+          <li><strong>SSRF Re-check:</strong> URL documents re-run <code>checkUrlAsync()</code> right before navigation to narrow DNS rebinding windows.</li>
+          <li><strong>Legacy Normalization &amp; Content Load:</strong> Raw HTML auto-converts Kruti Dev and Chanakya spans when requested (<code>convertLegacyFonts</code> defaulting to <code>'auto'</code>), normalizes Puppeteer wait options (<code>networkidle0</code>/<code>networkidle2</code>), and sets document markup.</li>
+          <li><strong>Report Pagination CSS:</strong> When <code>reportMode</code> or <code>avoidRowSplits</code> is active, injects print stylesheet rules locking repeating headers (<code>thead</code>), footers (<code>tfoot</code>), and unbroken rows (<code>tr</code>).</li>
+          <li><strong>Selectors &amp; Images Wait:</strong> Honors optional <code>waitForSelector</code> under security timeouts, then resolves pending images (<code>waitForImages</code>).</li>
+          <li><strong>Three-Stage Font Fallback:</strong> Checks static HTML, live computed <code>document.body.innerText</code>, and post-image DOM text. Pure Latin pages skip base64 injection altogether, saving ~1.9 MB of overhead while Devanagari, Bengali, Tamil, Arabic, and <code>₹</code> text pick up guaranteed font faces.</li>
+          <li><strong>Pixel-Budget Image Downsampling:</strong> Measures each image's rendered CSS box multiplied by DPI ratio and 1.25 headroom, converts opaque high-res photos to JPEG, keeps alpha transparency intact as PNG with SMask, applies BT.601 grayscale luma if enabled, and gracefully ignores CORS-tainted canvases.</li>
+          <li><strong>Single-Page &amp; Thermal Geometry:</strong> Thermal presets (80mm and 58mm) turn on <code>singlePage</code>. ONEX injects temporary CSS to neutralize <code>@page</code> size constraints, sets viewport width to print width, waits one animation frame to measure exact scroll height, clamps to PDF spec's 14,400 pt ceiling, and restores viewport state.</li>
+          <li><strong>Print &amp; Drift Retry:</strong> Calls Chromium print, quickly counts pages on latin1 bytes using regex instead of re-parsing the full DOM, and adjusts height up to 2 correction retries if Chromium page-rounded past 1 page.</li>
+          <li><strong>Security Ceiling &amp; Teardown:</strong> Enforces <code>maxPages</code> (1000 default), closes temporary contexts inside <code>finally</code>, and frees the limiter slot.</li>
+          <li><strong>Post-Render Loop (<code>toBuffer</code>):</strong> Checks optional SHA-256 LRU cache (disabled for live/URL documents), runs optimization (default <code>balanced</code>), loops across up to 3 progressive quality passes if <code>maxBytes</code> is still exceeded (including re-trying after PDF/A wrapping), enforces <code>PDF/A-1b</code>, <code>PDF/A-2b</code>, or <code>PDF/A-3b</code> if requested, and caches deterministic outputs.</li>
+        </ol>
+
+        <h3 id="lifecycles">2.3 Two Lifecycles: One-Shot vs Live Session</h3>
+        <p>
+          One-shot calls (<code>setContent</code> or <code>setURL</code>) build an isolated context per render and burn it down right after printing. Nothing lingers in memory across API requests. Live sessions (<code>goto</code>, <code>setContentLive</code>, interactive typing or clicking) bind a keyed page object inside <code>PagePool</code> so double renders see your DOM state immediately—and ONEX deliberately disables LRU caching in live mode because mutated DOM state cannot be safely keyed from static input strings.
+        </p>
+
+        <h3 id="surfaces">2.4 Four Delivery Surfaces, One Core Engine</h3>
+        <p>
+          Whether teams invoke ONEX directly in Node/TypeScript, run it inside Docker behind an API gateway over HTTP, wire it to coding agents via stdio MCP, or drop it into existing scripts through <code>onex-pdf/puppeteer</code> and the CLI, every surface funnels through the exact same validation, SSRF rules, optimizer, and compliance routines.
+        </p>
+      </section>
+
+      <section id="core-engine">
+        <h2>3. Feature-by-Feature Deep Analysis</h2>
+
+        <h3>3.1 Core Engine, Crash Recovery &amp; Backpressure</h3>
+        <h4>Engine Lifecycle &amp; Epoch Invalidation</h4>
+        <p>
+          Chromium crashes happen under heavy production PDF traffic. Rather than crashing your worker process or leaking orphaned promises, ONEX tracks two integer counters on <code>ONEXEngine</code>: <code>epochValue</code> bumps every time the browser launches or relaunches after disconnect, while <code>relaunchCount</code> records transparent recoveries. When a live session invokes any method after a crash, <code>PagePool.acquire()</code> detects the stale epoch immediately in O(1) time without walking active locks, allocates a clean page on the fresh browser, replays the document's recorded origin recipe (either last URL or HTML snapshot), and flips <code>doc.wasRecovered = true</code> so your application knows state was rebuilt.
+        </p>
+        <p>
+          Startup arguments pass through a strict denylist (<code>FORBIDDEN_SWITCHES</code>) splitting flags on <code>=</code> so disguised attempts like <code>--no-sandbox=1</code> are rejected with <code>ONEX_UNSAFE_BROWSER_ARG</code>. Only root processes inside Ubuntu AppArmor user-namespace constraints can opt into <code>allowInsecureSandboxForRoot: true</code>—and non-root callers passing that flag fail closed with <code>ONEX_INSECURE_SANDBOX_MISUSE</code> because sandbox relaxation without necessity is a bug.
+        </p>
+
+        <h4>Live Automation &amp; CSP-Safe Multi-Arg Handling</h4>
+        <p>
+          Playwright imposes strict element handle limits across multi-argument browser evaluations, and older wrappers fell back to in-page <code>new Function()</code> which crashes immediately on sites enforcing strict Content Security Policy or Trusted Types. ONEX bypasses both hazards by routing multi-argument calls directly through CDP <code>Runtime.callFunctionOn</code> and resolving mixed primitive/ElementHandle lists via a clean page-global registry keyed by <code>Symbol.for('onex.handleBox')</code> inside <code>src/puppeteer/index.ts</code>.
+        </p>
+
+        <h4>Bounded Worker Batching &amp; Limiter</h4>
+        <p>
+          Calling <code>engine.renderBatch()</code> pulls work through a shared worker cursor clamped at <code>Math.min(security.maxConcurrency, requested, jobs.length)</code>. Even if an application passes <code>concurrency: 100</code>, the engine security ceiling keeps concurrency bounded cleanly without pre-allocating a queue of pending closures for every single job.
+        </p>
+
+        <h3 id="render-media">3.2 Media Pipeline, Thermal Presets &amp; Byte Budgets</h3>
+        <p>
+          Real Indian POS billing needs continuous long receipts without arbitrary A4 page cuts, whereas government tender uploads reject anything over 200 KB.
+        </p>
+        <ul>
+          <li><strong>80mm &amp; 58mm Thermal Support:</strong> Widths (227 pt and 164 pt) automatically activate continuous height calculation with zero margins unless overridden.</li>
+          <li><strong>Progressive <code>maxBytes</code> Passes:</strong> When an optimized document still sits over your target byte limit, ONEX drops back to source HTML and retries through three progressively leaner compression profiles: 125 DPI at 0.70 JPEG quality, 96 DPI at 0.54 quality, then 72 DPI grayscale with aggressive metadata/info stripping—stopping the moment the budget holds. Crucially, even if <code>pdfA</code> compliance runs afterward, a final tight pass respects the budget after wrapping ICC and XMP archival streams.</li>
+          <li><strong>Alpha-Aware Re-Encoding:</strong> Scanning pixels after canvas readback solves an ugly real-world bug where transparent PNG signatures (from API endpoints that omit <code>.png</code> extensions) previously turned into solid black JPEG squares. Any image holding even one pixel with alpha below 255 stays PNG. Grayscale conversion uses standard BT.601 luminance weights (<code>0.299R + 0.587G + 0.114B</code>).</li>
+          <li><strong>XSS-Safe Page Number Templates:</strong> Supplying custom footers via <code>pageNumbers: { format }</code> HTML-escapes every character first before swapping safe <code>{page}</code> and <code>{total}</code> placeholders into Chromium footer spans, whitelists color values, and clamps font sizes between 7 and 20 px.</li>
+        </ul>
+
+        <h3 id="unicode-indic">3.3 Unicode 16 Pipeline &amp; Legacy Hindi Conversion</h3>
+        <p>
+          Text diagnostics in <code>src/unicode/</code> do not rely on V8's built-in <code>Intl.Segmenter</code> quirks; they ship tables built directly from Unicode 16.0 UCD data.
+        </p>
+        <ul>
+          <li><strong>Script Detection:</strong> Frozen binary-searchable <code>[lo, hi, scriptIndex]</code> triples cover 168 scripts—including the seven newest Unicode 16 additions (Garay, Gurung Khema, Kirat Rai, Ol Onal, Sunuwar, Todhri, Tulu Tigalari)—plus UAX #24 run splitting and 22 right-to-left scripts.</li>
+          <li><strong>Complete UAX #29 Graphemes:</strong> Handles GB3 through GB13 rules natively (Hangul composition chains, ZWJ emoji sequences with Extend lookbehind, odd/even regional indicator flags) using flat frozen typed tables for zero per-codepoint Map churn.</li>
+          <li><strong>Kruti Dev &amp; Chanakya Visual-to-Unicode Converter:</strong> Decades of older Hindi land records, gazettes, and court orders are stored in non-Unicode font byte mappings where vowel signs (short <em>i</em> matra) and half-<em>ra</em> rephs are ordered visually on screen rather than phonetically in memory. ONEX maps 104 Kruti Dev pairs and 56 Chanakya pairs greedy-longest-match-first, marks visual modifiers with temporary Private Use sentinel codes (<code>U+E001</code>, <code>U+E002</code>), walks halant consonant conjuncts to shift short-<em>i</em> and reph into phonetic order, applies cleanup ligature normalizations, and finishes in strict Unicode NFC—automatically rewriting CSS <code>font-family</code> attributes in HTML streams to <code>Noto Sans Devanagari</code> without corrupting inline script or style blocks.</li>
+        </ul>
+
+        <h3 id="font-system">3.4 Font Parser, Intelligence &amp; Runtime Fallback</h3>
+        <p>
+          Reading raw font files purely in Node (`src/fonts/parser.ts`) extracts OpenType sfnt directory tables, UTF-16BE naming records, weight/italic OS/2 flags, cmap formats 4 and 12 (preferring full UCS-4 `(3, 10)` subtables and handling non-zero `idRangeOffset` tables correctly), and detects embedded Chromium color emoji tables (`CBDT`, `CBLC`, `COLR`, `CPAL`, `SVG`). `FontManager` deduplicates identical font binaries by SHA-256 hash and builds a sorted `Uint32Array` glyph census so `hasCodePoint()` runs in O(log n) with minimal garbage collection.
+        </p>
+        <p>
+          Inside browser pages, `runtime-fonts.ts` pairs bundled regional fonts with an inventive alias trick: registering Noto Sans a second time under the name `'ONEX Rupee'` restricted strictly via `unicode-range: U+20B9`. That ensures the Indian Rupee symbol renders cleanly on stripped Alpine Linux or minimal Docker containers while leaving existing invoice fonts (`Georgia`, `Inter`, `Roboto`) completely untouched on Latin text. Client-side DOM scanning applies `dir="auto"` and `unicode-bidi: plaintext` automatically whenever RTL runs appear, backed by a live `MutationObserver` for dynamically hydrated templates.
+        </p>
+
+        <h3 id="pdf-core">3.5 PDF Parser, Writer &amp; Signature Guard</h3>
+        <p>
+          PDF files in the wild routinely violate textbook formatting rules, so ONEX's parser (`src/pdf/parser.ts`) trusts-but-verifies. Stream `/Length` integers are sanity-checked against the expected `endstream` offset—falling back to literal byte scanning when producers miscalculate lengths, retrying `FlateDecode` with off-by-one byte trimming, implementing Sub/Up/Average/Paeth PNG predictors, chasing classic xref and PDF 1.5+ xref `/Prev` chains with cycle guards, scanning the trailing 4,096 bytes for the latest `startxref` (critical for incrementally updated signed PDFs), and offering forensic `recoverByScan()` recovery when xref tables are corrupted.
+        </p>
+        <p>
+          For mutations that recreate documents cleanly, the standard writer uses dual-layout writing (object streams + `/W [1 4 2]` compressed xref streams vs classic tables, picking whichever yields fewer bytes) while preserving `/Type /Metadata` uncompressed to satisfy archival specs and copying `DCTDecode`/`JPXDecode` photo streams untouched. For signatures, `writePdfIncremental()` keeps every byte of the source file immutable, appending only delta objects and a chained `/Prev` xref table. Before full rewrites run, `assertNotSignedForMutation()` blocks optimization, merging, page extraction, watermarking, and PDF/A rewriting on signed files (including widget-only `/FT /Sig` annotations) unless you explicitly opt into `allowModifySigned: true`.
+        </p>
+
+        <h3 id="optimizer">3.6 Four-Level Optimizer Matrix</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Pipeline Stage</th>
+                <th><code>none</code></th>
+                <th><code>fast</code></th>
+                <th><code>balanced</code> (default)</th>
+                <th><code>maximum</code></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Reachability GC (DFS depth 100 from Root/Info)</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Semantic Stream Deduplication (decoded SHA-256 + stripped dict)</td>
+                <td>—</td>
+                <td>—</td>
+                <td>Yes</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Object Deduplication (3 fixed-point passes, protects page tree)</td>
+                <td>—</td>
+                <td>—</td>
+                <td>Yes</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Strip Metadata / Info</td>
+                <td>—</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Strip Page Thumbnails &amp; Private PieceInfo</td>
+                <td>—</td>
+                <td>—</td>
+                <td>—</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Object Stream Packing (<code>ObjStm</code>, 100 objects/container)</td>
+                <td>—</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Zlib Deflate Level</td>
+                <td>6</td>
+                <td>6</td>
+                <td>6</td>
+                <td>9</td>
+              </tr>
+              <tr>
+                <td>Empirical Dual-Layout Selection (smallest bytes kept)</td>
+                <td>—</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td>Yes</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          What makes stream deduplication unusually effective is hashing <em>decompressed</em> bytes plus dictionary keys minus <code>/Length</code> and <code>/Filter</code>. Identical font programs or ICC profiles encoded differently by separate producers collapse into a single shared object while preserving every character's searchability.
+        </p>
+
+        <h3 id="toolkit">3.7 Pure-JS Merge, Split &amp; Watermark</h3>
+        <p>
+          <code>mergePdfs()</code> guarantees zero cross-file object ID collisions by remapping every document cleanly into fresh slots starting after shared `/Catalog` and `/Pages` containers, materializing inherited <code>MediaBox</code>, <code>CropBox</code>, <code>Resources</code>, and <code>Rotate</code> properties directly onto leaf pages, then deduplicating shared font/image streams across merged inputs. <code>watermarkPdf()</code> wraps original page content inside isolated <code>q ... Q</code> graphics state boundaries, respects page rotation (0°, 90°, 180°, 270°), escapes literal delimiters safely to prevent content-stream injection, maps <code>₹</code> to <code>Rs.</code> cleanly for WinAnsi Helvetica compatibility, and rejects silent signature invalidation.
+        </p>
+
+        <h3 id="compliance">3.8 Verification &amp; PDF/A Compliance Suite</h3>
+        <p>
+          Signature verification (`verifyPdfSignatures()`) walks both annotation widgets and top-level `/Type /Sig` dictionaries sorted cleanly in file offset order, checks `/ByteRange` structural bounds (confirming the gap matches the exact hex string of `/Contents`), reports trailing bytes appended outside the signature range, parses ASN.1 CMS `SignedData` across every `SignerInfo`, retags implicit `[0]` `signedAttrs` bytes to `0x31` `SET OF` per RFC 5652 before verifying RSA/ECDSA digests with timing-safe comparison, detects DocMDP `/P` permissions and RFC 3161 TSA timestamps, and supports verifying certificate chains against supplied `trustedCaPem` anchors plus certificate validity periods.
+        </p>
+        <p>
+          Archival tooling (`validatePdfA()` and `enforcePdfA()`) enforces strict `PDF/A-1b`, `PDF/A-2b`, and `PDF/A-3b` requirements: recursive dictionary scanning strips nested inline <code>/OpenAction</code>, <code>/AA</code>, JavaScript, Launch actions, external `/URI` links, and non-compliant transparency masks; writes compliant uncompressed UTF-8 XMP metadata packets; synthesizes a clean 5-tag sRGB IEC61966-2.1 ICC profile dynamically in 68 lines (avoiding third-party ICC copyright baggage); enforces classic PDF 1.4 xref syntax on `PDF/A-1b`; permits `/AFRelationship` XML attachments on `PDF/A-3b`; and validates embedded fonts strictly.
+        </p>
+
+        <h3 id="extraction">3.9 Inspection, Tables &amp; GSTIN Checksum</h3>
+        <p>
+          Reading raw PDF text reliably is subtle because multi-byte fonts embed mixed 1-byte and 2-byte glyph codes inside content operators. `extractText()` pairs a `ToUnicode` CMap parser with a 1-byte vs 2-byte CID auto-detector that scores hits against actual code maps, handles PDF/UA `/ActualText` marked spans (crucial for emoji extraction), and formats Indic punctuation naturally.
+        </p>
+        <p>
+          Building structured tables on top (`extractTables()`) tracks full <code>cm</code>, <code>Tm</code>, and <code>Td</code> matrices, recurses into Form XObjects up to depth 8, treats large negative kerning gaps (<code>&gt;= 350/1000em</code>) in <code>TJ</code> arrays as column split hints, clusters rows into aligned vertical columns from anchor headers without erasing blank cells, and merges multi-page ledger continuations by deduplicating repeated page headers. <code>extractInvoiceData()</code> matches priorities carefully so <em>Sub Total</em> lines never hijack <em>Grand Total</em>, parses CGST/SGST/IGST rates, and runs India's official Base-36 Luhn Mod-36 checksum via <code>isValidGstin()</code>. Alongside it, <code>inspectScanQuality()</code> separates searchable, scanned, hybrid, and blank pages, estimates per-page DPI, warns under 150 DPI, and reports 200 KB GovTech upload readiness.
+        </p>
+
+        <h3 id="security-core">3.10 Fail-Closed Security Architecture</h3>
+        <p>
+          Untrusted templates and external URLs go through multi-layer SSRF and filesystem defenses rarely seen inside PDF engines:
+        </p>
+        <ul>
+          <li><strong>Full IPv4 &amp; IPv6 Transition SSRF Blocking:</strong> Blocks RFC1918, loopback, link-local cloud metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), and recursively extracts embedded IPv4 addresses inside IPv4-compatible (`::/96`), IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), and 6to4 (`2002::/16`) tunnels while stripping trailing dots and zone IDs.</li>
+          <li><strong>DNS-Rebinding Defense:</strong> Resolves host A and AAAA records with a bounded cache before requests proceed.</li>
+          <li><strong>Redirect-Hop Re-validation:</strong> Fetches sub-resources manually using <code>maxRedirects: 0</code>, checking up to 10 redirect hops against SSRF policy so an allowed public domain returning HTTP 302 to <code>169.254.169.254</code> gets cut off before Chromium connects.</li>
+          <li><strong>Symlink-Safe Path Confinement:</strong> Resolves canonical ancestor paths with <code>realpathSync</code> and validates containment via <code>path.relative</code>, stopping sibling-prefix bypasses and symlink traversal even when output files do not exist on disk yet.</li>
+          <li><strong>Cryptographic HTTP Auth &amp; Slowloris Protections:</strong> Hashes API keys with SHA-256 before <code>timingSafeEqual</code> checks, destroys sockets instantly when payloads pass 20 MiB without draining attacker streams, enforces header/request timeouts, and preserves <code>Retry-After: 5</code> on 503 backpressure.</li>
+        </ul>
+
+        <div class="callout warn">
+          <div class="callout-title">Honest Security Residual Notes</div>
+          <p>
+            No client-side control eliminates OS-level DNS TOCTOU races completely because Chromium maintains its own resolver cache beneath Playwright routing; for high-threat multi-tenant SaaS clusters, pair ONEX's SSRF guards with an egress firewall / metadata iptables block on the container network. Also note ONEX refuses decrypting `/Encrypt` PDFs intentionally rather than guessing passwords or silently dropping protection without user consent.
+          </p>
+        </div>
+
+        <h3 id="frontends">3.11 HTTP Microservice, MCP Server, CLI &amp; Puppeteer Facade</h3>
+        <p>
+          All four interfaces now carry parity across both existing features and the newly shipped suite: 17 HTTP endpoints (`GET /health` + `POST /render`, `/optimize`, `/inspect`, `/tables`, `/scan-quality`, `/verify-signatures`, `/pdfa`, `/convert-legacy`, `/merge`, `/split`, `/watermark`, `/sign`, `/redact`, `/diff`, `/render-verified`, `/einvoice`), 18 path-confined stdio MCP tools for AI agents, 25 CLI commands with dedicated security exit code `3`, and `onex-pdf/puppeteer` forwarding thermal presets and ONEX optimizations transparently while isolating remote HTTP servers from local filesystem signing keys (`p12Path` is blocked on HTTP `/sign`, requiring inline P12/PEM credentials instead).
+        </p>
+      </section>
+
+      <section id="assessment">
+        <h2>4. Overall Assessment: Strengths &amp; Gaps</h2>
+        <p>
+          Stepping back, ONEX outperforms heavyweight browser wrappers on security and output size while outperforming pure-JS PDF assemblers on multilingual fidelity, analytics, and government compliance. Below is an honest accounting of where gaps stood at baseline and which high-severity priorities are now closed vs still queued for future polish:
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Area / Gap</th>
+                <th>Details &amp; Tradeoff</th>
+                <th>Severity</th>
+                <th>Current Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Digital Signing</td>
+                <td>Sign, co-sign via incremental append, DocMDP, P12/PEM/callback, RFC 3161 TSA</td>
+                <td><span class="badge high">High</span></td>
+                <td><span class="badge done">Shipped (v1.5)</span></td>
+              </tr>
+              <tr>
+                <td>True Redaction</td>
+                <td>Remove PII text/image operators + fail-closed post-redaction audit</td>
+                <td><span class="badge high">High</span></td>
+                <td><span class="badge done">Shipped (v1.5)</span></td>
+              </tr>
+              <tr>
+                <td>Semantic PDF Diff</td>
+                <td>Word/layout/resource diffs + visual strikethrough/green highlight redlines</td>
+                <td><span class="badge med">Medium</span></td>
+                <td><span class="badge done">Shipped (v1.5)</span></td>
+              </tr>
+              <tr>
+                <td>Render Verification</td>
+                <td>Round-trip audit + tamper-evident HMAC XMP manifest</td>
+                <td><span class="badge med">Medium</span></td>
+                <td><span class="badge done">Shipped (v1.5)</span></td>
+              </tr>
+              <tr>
+                <td>PDF/A-3 E-Invoice</td>
+                <td>EN 16931 CII XML + ISO-18004 QR + India IRP JWT verification</td>
+                <td><span class="badge high">High</span></td>
+                <td><span class="badge done">Shipped (v1.5)</span></td>
+              </tr>
+              <tr>
+                <td>Signature Guard &amp; Chains</td>
+                <td>Widget-only `/FT /Sig` guard, all SignerInfos, chain/expiry/TSA checks</td>
+                <td><span class="badge med">Medium</span></td>
+                <td><span class="badge done">Closed in v1.5</span></td>
+              </tr>
+              <tr>
+                <td><code>maxBytes</code> + <code>pdfA</code> Order</td>
+                <td>Post-PDF/A budget re-check if combined with size caps</td>
+                <td><span class="badge low">Low</span></td>
+                <td><span class="badge done">Closed in v1.5</span></td>
+              </tr>
+              <tr>
+                <td>PDF Password Decrypt</td>
+                <td><code>/Encrypt</code> detected cleanly; RC4/AES object decryption not included</td>
+                <td><span class="badge high">High</span></td>
+                <td>Explicit refusal (by design)</td>
+              </tr>
+              <tr>
+                <td>Font Subsetting on Fallback</td>
+                <td>Fallback runtime injects whole TTF base64 (~330 KB on Devanagari); Chromium subsets printed PDFs automatically</td>
+                <td><span class="badge med">Medium</span></td>
+                <td>Planned enhancement</td>
+              </tr>
+              <tr>
+                <td>AcroForm Field Merge</td>
+                <td>Interactive non-signature form fields across merged files need /AcroForm stitching</td>
+                <td><span class="badge low">Low</span></td>
+                <td>Planned enhancement</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="feature-sign">
+        <h2>5. Five Next-Level Capabilities (Now Built Into ONEX)</h2>
+        <div class="callout shipped">
+          <div class="callout-title">All Five Report Proposals Are Now Implemented &amp; Verified</div>
+          <p>Everything scoped in Chapter 5 of the deep-dive analysis is live in TypeScript across Node API, CLI, HTTP server, and MCP tools, covered by automated tests using real cryptographic keys, live Chromium renders, and mock TSA endpoints.</p>
+        </div>
+
+        <h3>5.1 <code>signPdf()</code> — PAdES-Ready Digital Signing Suite</h3>
+        <p>
+          <strong>Why it matters:</strong> Verifying signatures only solves half of a government or ERP document workflow. Indian e-tenders, GST filings, court submissions, and EU eIDAS PAdES documents need authentic CMS detached signatures applied cleanly—including hardware USB eTokens, co-signing without breaking earlier signatures, DocMDP lock levels, and RFC 3161 trusted timestamps. Mainstream npm tools like <code>pdf-lib</code> left digital signing open as a stale issue for years, while smaller helpers fail on multiple co-signatures and timestamps.
+        </p>
+        <p>
+          <strong>How ONEX solves it:</strong> Uses a new <code>writePdfIncremental()</code> writer mode that preserves every byte of prior revisions untouched and chains a clean classic xref subsection with <code>/Prev</code>. Supports encrypted PKCS#12/PFX bundles (`parsePkcs12()` with OpenSSL PKCS8 + PBES2 decryption), PEM keys/certificates, and async external callback signers for USB PKCS#11 HSM tokens. Optionally fetches SSRF-checked RFC 3161 TSA tokens and attaches them inside `unsignedAttrs`, stamps visual signature badges via isolated Form XObjects, and closes a self-verifying loop with `verifyPdfSignatures()`.
+        </p>
+<pre><code>import { signPdf, verifyPdfSignatures } from 'onex-pdf';
+
+const signed = await signPdf(pdfBuffer, {
+  signer: { p12Path: 'dsc-cert.p12', passphrase: 'secret' },
+  reason: 'Authorised Signatory',
+  location: 'New Delhi, IN',
+  tsaUrl: 'https://timestamp.example.in',
+  docMdp: 'formFillAndSign',
+  appearance: { position: 'bottomRight', includeDate: true },
+});
+
+const audit = verifyPdfSignatures(signed, { trustedCaPem: rootCaPem, checkExpiry: true });</code></pre>
+        <p>Expected audit result: <code>audit.allValid === true</code> with <code>hasTimestamp === true</code>, <code>docMdpPermission === 2</code>, and <code>chainValid === true</code>.</p>
+      </section>
+
+      <section id="feature-redact">
+        <h3>5.2 <code>redactPdf()</code> — True Redaction Engine (Self-Verified)</h3>
+        <p>
+          <strong>Why it matters:</strong> Drawing black rectangles over sensitive fields is one of the most common enterprise data-breach mistakes in PDF handling—anyone selecting text or running an extractor still pulls full Aadhaar numbers, PAN IDs, or bank account credentials out from underneath the rectangle.
+        </p>
+        <p>
+          <strong>How ONEX solves it:</strong> Reuses the CTM-aware content-stream tokenizer to inspect every text slice and image <code>Do</code> call across pages and Form XObjects. Built-in Indian PII recognizers detect Aadhaar (12-digit), PAN, checksum-validated GSTIN, +91 phone numbers, IFSC codes, email addresses, and Luhn-checked credit cards alongside custom search strings, regular expressions, and explicit pixel/point rectangles. Matched text operators are surgically stripped or split inside <code>TJ</code> arrays so surrounding non-sensitive text stays readable while offending glyph bytes disappear forever. Dropped image XObjects are pruned from page resources and swept by reachability GC, metadata is scrubbed, black burn boxes isolate cleanly inside <code>q ... Q</code> scopes, and—crucially—<code>redactPdf()</code> re-extracts text from the final file to verify zero leaks remain, throwing <code>ONEX_REDACTION_VERIFICATION_FAILED</code> if anything survives.
+        </p>
+<pre><code>import { redactPdf } from 'onex-pdf';
+
+const { bytes, report } = redactPdf(pdfBuffer, {
+  detect: ['aadhaar', 'pan', 'gstin', 'phone', 'ifsc', 'email'],
+  search: ['CONFIDENTIAL-PROJECT-X'],
+  burnIn: true,
+  scrubMetadata: true,
+});</code></pre>
+        <p>Returns clean scrubbed bytes plus <code>report.verified === true</code> and an empty <code>report.leaks</code> list (never leaks silent partial matches).</p>
+      </section>
+
+      <section id="feature-diff">
+        <h3>5.3 <code>diffPdfs()</code> — Semantic PDF Diff &amp; Redline Output</h3>
+        <p>
+          <strong>Why it matters:</strong> When contracts, tender corrigendums, or revised quotes change between versions, pixel-based image comparisons require Poppler or native binaries and shout false alarms whenever pagination shifts by half a centimeter.
+        </p>
+        <p>
+          <strong>How ONEX solves it:</strong> Runs a three-layer pure TypeScript diff: word/char/line Myers LCS sequence diff on extracted runs, geometric coordinate comparison across <code>extractPositionedText()</code> bounding boxes to classify text that moved rather than vanished (<code>blocksMoved</code>), and structural diff across fonts, images, page counts, and metadata. Calling <code>buildRedlinePdf()</code> overlays non-destructive translucent green highlights and red strikethrough markers directly onto pages for instant human sign-off.
+        </p>
+<pre><code>import { diffPdfs, buildRedlinePdf } from 'onex-pdf';
+
+const diff = diffPdfs(oldContract, revisedContract, {
+  granularity: 'word',
+  ignore: { whitespace: true, metadata: false },
+});
+
+const reviewPdf = buildRedlinePdf(oldContract, revisedContract);</code></pre>
+      </section>
+
+      <section id="feature-verified">
+        <h3>5.4 <code>renderVerified()</code> — Self-Auditing Render-Verify Loop</h3>
+        <p>
+          <strong>Why it matters:</strong> Generating financial PDFs relies on faith once templates leave your server—floating-point rounding glitches, hidden table truncation, or missing font glyphs fail silently unless a human QA engineer eyeballs every invoice. No mainstream package closes this loop automatically because rendering and extraction rarely share the same engine.
+        </p>
+        <p>
+          <strong>How ONEX solves it:</strong> <code>engine.renderVerified()</code> prints the HTML document, runs ONEX's own extractor right back over the output bytes, compares extracted grand totals, subtotals, tax totals, invoice numbers, GSTIN checksums, line-item sums, and required phrases against expectations, retries once conservatively if an async timing glitch occurred, throws <code>ONEX_RENDER_VERIFICATION_FAILED</code> on persistent mismatch, and stamps an HMAC-SHA256 tamper-evident manifest directly into the PDF's XMP metadata. Months later, <code>verifyIntegrity()</code> recomputes extracted content hashes and checks the HMAC signature without needing Chromium at all.
+        </p>
+<pre><code>const result = await engine.renderVerified(invoiceData, html, {
+  format: 'A4',
+  hmacSecret: process.env.MANIFEST_SECRET,
+  expectations: {
+    grandTotal: invoiceData.grandTotal,
+    gstin: invoiceData.sellerGstin,
+    verifyLineItemSum: true,
+  },
+});
+
+const status = verifyIntegrity(result.bytes, { hmacSecret: process.env.MANIFEST_SECRET });</code></pre>
+      </section>
+
+      <section id="feature-einvoice">
+        <h3>5.5 <code>PDF/A-3b</code> &amp; Hybrid E-Invoice Pack (CII XML + India IRP QR)</h3>
+        <p>
+          <strong>Why it matters:</strong> Global and Indian invoicing mandates demand two things inside one file: European EN 16931 ZUGFeRD / Factur-X systems require valid <code>PDF/A-3b</code> archives carrying embedded Cross-Industry Invoice XML attachments, while India GST e-invoicing adds cryptographically signed JWT QR payloads issued by NIC/IRP portals. Until now developers had to wire three disparate packages and hope nothing broke archival rules.
+        </p>
+        <p>
+          <strong>How ONEX solves it:</strong> Extends PDF/A support cleanly to <code>PDF/A-3b</code> with Catalog <code>/AF</code> and <code>/AFRelationship</code> streams, generates EN 16931 CII XML (`buildCiiXml()`), verifies signed RS256/ES256 IRP QR JWTs (`parseIndiaIrpQr()`), draws scannable crisp vector ISO-18004 QR SVG codes up to Version 40 without external libraries (`generateQrSvg()`), renders and bundles everything via <code>engine.renderEInvoice()</code>, and performs a final extraction round-trip check verifying the rendered invoice numbers, totals, and GSTINs match the embedded XML payload.
+        </p>
+<pre><code>const einvoice = await engine.renderEInvoice(invoiceData, htmlTemplate, {
+  cii: { profile: 'en16931' },
+  indiaQr: {
+    irpPayload: signedIrpJwt,
+    publicKeyPem: nicPublicKeyPem,
+    verifySignature: true,
+  },
+});</code></pre>
+      </section>
+
+      <section id="roadmap">
+        <h2>6. Delivery Strategy &amp; Impact vs Effort Matrix</h2>
+        <p>
+          Looking back at how the original report mapped effort vs ecosystem differentiation, the quick wins reused existing extraction and validation primitives while incremental PDF writing formed the deepest structural moat—unlocking multi-signatures, DocMDP locks, and future interactive form extensions cleanly.
+        </p>
+
+        <div class="chart-card">
+          <svg viewBox="0 0 720 340" width="100%" height="auto" role="img" aria-label="Impact vs Effort Matrix">
+            <rect x="0" y="0" width="720" height="340" rx="12" fill="#0c1526" />
+            <line x1="70" y1="280" x2="680" y2="280" stroke="#475569" stroke-width="1.5" />
+            <line x1="70" y1="30" x2="70" y2="280" stroke="#475569" stroke-width="1.5" />
+            <line x1="375" y1="30" x2="375" y2="280" stroke="#334155" stroke-dasharray="5,5" />
+            <line x1="70" y1="155" x2="680" y2="155" stroke="#334155" stroke-dasharray="5,5" />
+            <text x="160" y="48" fill="#34d399" font-size="11" font-weight="700">QUICK WINS (HIGH IMPACT, LOW EFFORT)</text>
+            <text x="445" y="48" fill="#38bdf8" font-size="11" font-weight="700">STRATEGIC MOATS (COMPLEX + DEFENSIBLE)</text>
+            <text x="375" y="318" fill="#94a3b8" font-size="12" text-anchor="middle">Implementation Effort (1 = Low, 5 = Deep Protocol Engineering)</text>
+            <text x="24" y="155" fill="#94a3b8" font-size="12" text-anchor="middle" transform="rotate(-90 24 155)">Market Differentiation</text>
+
+            <circle cx="230" cy="82" r="10" fill="#fb7185" />
+            <text x="246" y="86" fill="#f8fafc" font-size="12" font-weight="600">4. renderVerified() Loop (Shipped)</text>
+
+            <circle cx="345" cy="96" r="10" fill="#14b8a6" />
+            <text x="210" y="118" fill="#cbd5e1" font-size="11.5" font-weight="600">3. diffPdfs() Semantic Diff (Shipped)</text>
+
+            <circle cx="385" cy="74" r="10" fill="#f59e0b" />
+            <text x="401" y="78" fill="#f8fafc" font-size="12" font-weight="600">2. redactPdf() PII Purge (Shipped)</text>
+
+            <circle cx="465" cy="112" r="10" fill="#a855f7" />
+            <text x="481" y="116" fill="#cbd5e1" font-size="11.5" font-weight="600">5. PDF/A-3b E-Invoice + QR (Shipped)</text>
+
+            <circle cx="600" cy="64" r="11" fill="#38bdf8" />
+            <text x="470" y="59" fill="#e0f2fe" font-size="12" font-weight="700">1. signPdf() PAdES Suite (Shipped)</text>
+          </svg>
+          <div class="chart-caption">Figure 2: Impact vs effort positioning across all 5 capabilities—originally phased across 4–6 months, now delivered and tested together in the codebase.</div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Phase</th>
+                <th>Capability</th>
+                <th>Engineering Rationale</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Phase 1</td>
+                <td><code>renderVerified()</code> self-audit + HMAC manifest</td>
+                <td>Fastest immediate trust loop reusing existing extractor and XMP metadata infrastructure</td>
+                <td><span class="badge done">Done</span></td>
+              </tr>
+              <tr>
+                <td>Phase 2</td>
+                <td><code>redactPdf()</code> &amp; <code>diffPdfs()</code> + Redline</td>
+                <td>Built cleanly atop the CTM-aware tokenizer and graphics-state overlay utilities</td>
+                <td><span class="badge done">Done</span></td>
+              </tr>
+              <tr>
+                <td>Phase 3</td>
+                <td><code>signPdf()</code> PAdES Suite + Incremental Writer</td>
+                <td>Establishes append-only byte preservation, DER encoding, TSA timestamps, and DocMDP rules</td>
+                <td><span class="badge done">Done</span></td>
+              </tr>
+              <tr>
+                <td>Phase 4</td>
+                <td><code>PDF/A-3b</code> + CII/Factur-X XML + India IRP QR</td>
+                <td>Combines archival compliance, EU XML standards, and verified Indian GST QR pipelines</td>
+                <td><span class="badge done">Done</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="sources">
+        <h2>Appendix: Market Research &amp; Competitive Evidence</h2>
+        <p>
+          Competitive positioning claims reviewed prior to building these features were verified against public package documentation and issue trackers:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Ecosystem Observation</th>
+                <th>Public Source Reference</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>pdf-lib</code> lacks native digital signature APIs (open request since 2019)</td>
+                <td><a href="https://github.com/Hopding/pdf-lib/issues/172">github.com/Hopding/pdf-lib/issues/172</a> &amp; <code>pdf-lib.js.org</code> API docs</td>
+              </tr>
+              <tr>
+                <td><code>pdf-lib</code> lacks built-in encryption/decryption (third-party add-ons exist)</td>
+                <td><a href="https://github.com/Hopding/pdf-lib/issues/243">github.com/Hopding/pdf-lib/issues/243</a> &amp; <code>pdf-lib-encrypt</code></td>
+              </tr>
+              <tr>
+                <td><code>pdf-lib</code> omits text editing/removal APIs for surgical redaction</td>
+                <td><a href="https://www.npmjs.com/package/pdf-lib">npmjs.com/package/pdf-lib</a></td>
+              </tr>
+              <tr>
+                <td>True redaction + verification lived mainly inside paid commercial SDKs or minimal standalone wrappers</td>
+                <td><code>docs.apryse.com/web/redaction/redaction</code> &amp; <code>@liiift-studio/pdf-redact</code></td>
+              </tr>
+              <tr>
+                <td>Semantic JSON + redline PDF diffs on npm relied on native Poppler binaries or pixel diffs</td>
+                <td><code>github.com/akotsin/pdf-pixel-diff</code> &amp; <code>github.com/vslavik/diff-pdf</code></td>
+              </tr>
+              <tr>
+                <td>ZUGFeRD/Factur-X XML tools were standalone from HTML rendering and verification</td>
+                <td><code>@lucaapp/zugferd-ts</code> &amp; <code>github.com/jslno/node-zugferd</code></td>
+              </tr>
+              <tr>
+                <td>India IRP GST QR verifiers lacked unified PDF rendering and PDF/A-3b generation</td>
+                <td><code>@financica/gst-einvoice-qr</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer>
+        <p>
+          <strong>ONEX PDF Engine</strong> · Apache-2.0 License · Bundled Noto fonts under SIL Open Font License · Unicode 16 UCD tables under Unicode License.
+          Built at <a href="https://github.com/BAHUBALISID/onex">github.com/BAHUBALISID/onex</a>.
+        </p>
+      </footer>
+    </main>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

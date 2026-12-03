@@ -19,6 +19,8 @@ const BOOLEAN_FLAGS = new Set([
   'invoice',
   'enforce',
   'allow-modify-signed',
+  'burn-in',
+  'scrub-metadata',
 ]);
 
 interface ParsedArgs {
@@ -76,7 +78,12 @@ Usage:
   onex tables <file.pdf> [--invoice]
   onex scan-quality <file.pdf>
   onex verify-signatures <file.pdf>
-  onex pdfa <in.pdf> [<out.pdf>] [--level PDF/A-1b|PDF/A-2b] [--enforce]
+  onex pdfa <in.pdf> [<out.pdf>] [--level PDF/A-1b|PDF/A-2b|PDF/A-3b] [--enforce]
+  onex sign <in.pdf> <out.pdf> --p12 <cert.p12> | --key <k.pem> --cert <c.pem> [--passphrase "..."]
+  onex redact <in.pdf> <out.pdf> [--detect aadhaar,pan,gstin,phone] [--search "secret"]
+  onex diff <old.pdf> <new.pdf> [--redline <redline.pdf>] [--granularity word|char|line]
+  onex render-verified <in.html> <out.pdf> [--expect <expectations.json>]
+  onex einvoice <in.html> <out.pdf> --invoice-json <invoice.json> [--irp-qr "..."]
   onex convert-legacy <text|in.html> [--encoding auto|krutidev|chanakya]
   onex optimize <in.pdf> <out.pdf> [--level none|fast|balanced|maximum]
   onex validate <file.pdf>
@@ -166,7 +173,8 @@ async function main(): Promise<number> {
           pageNumbers: flags.get('page-numbers') === true ? true : undefined,
           grayscaleImages: flags.get('grayscale') === true ? true : undefined,
           maxBytes: maxBytes && Number.isFinite(maxBytes) ? maxBytes : undefined,
-          pdfA: pdfaFlag === 'PDF/A-1b' || pdfaFlag === 'PDF/A-2b' ? pdfaFlag : undefined,
+          pdfA:
+            pdfaFlag === 'PDF/A-1b' || pdfaFlag === 'PDF/A-2b' || pdfaFlag === 'PDF/A-3b' ? pdfaFlag : undefined,
         });
         const report = await doc.inspect();
         const opt = report.optimization;
@@ -382,12 +390,17 @@ async function main(): Promise<number> {
 
     case 'pdfa': {
       if (positional.length < 1) {
-        process.stderr.write('pdfa requires <in.pdf> [<out.pdf>] [--level PDF/A-1b|PDF/A-2b] [--enforce]\n');
+        process.stderr.write('pdfa requires <in.pdf> [<out.pdf>] [--level PDF/A-1b|PDF/A-2b|PDF/A-3b] [--enforce]\n');
         return EXIT_USAGE;
       }
       const { validatePdfA, enforcePdfA } = await import('./compliance/index.js');
       const bytes = await readFile(resolve(positional[0]));
-      const level = flags.get('level') === 'PDF/A-1b' ? 'PDF/A-1b' : 'PDF/A-2b';
+      const level =
+        flags.get('level') === 'PDF/A-1b'
+          ? 'PDF/A-1b'
+          : flags.get('level') === 'PDF/A-3b'
+            ? 'PDF/A-3b'
+            : 'PDF/A-2b';
       if (flags.get('enforce') === true || positional.length >= 2) {
         const res = enforcePdfA(bytes, {
           level,
@@ -421,6 +434,129 @@ async function main(): Promise<number> {
         process.stdout.write(converted + '\n');
       }
       return EXIT_OK;
+    }
+
+    case 'sign': {
+      if (positional.length < 2) {
+        process.stderr.write('sign requires <in.pdf> <out.pdf> --p12 <file.p12> | --key <k.pem> --cert <c.pem>\n');
+        return EXIT_USAGE;
+      }
+      const { signPdf } = await import('./compliance/index.js');
+      const pdfIn = await readFile(resolve(positional[0]));
+      const p12 = flags.get('p12');
+      const keyP = flags.get('key');
+      const certP = flags.get('cert');
+      const passphrase = typeof flags.get('passphrase') === 'string' ? String(flags.get('passphrase')) : undefined;
+      let signer: Parameters<typeof signPdf>[1]['signer'];
+      if (typeof p12 === 'string') {
+        signer = { p12Path: resolve(p12), passphrase };
+      } else if (typeof keyP === 'string' && typeof certP === 'string') {
+        signer = {
+          keyPem: await readFile(resolve(keyP), 'utf8'),
+          certPem: await readFile(resolve(certP), 'utf8'),
+          passphrase,
+        };
+      } else {
+        process.stderr.write('Provide --p12 <file.p12> or --key <key.pem> --cert <cert.pem>\n');
+        return EXIT_USAGE;
+      }
+      const outBytes = await signPdf(pdfIn, {
+        signer,
+        reason: typeof flags.get('reason') === 'string' ? String(flags.get('reason')) : undefined,
+        location: typeof flags.get('location') === 'string' ? String(flags.get('location')) : undefined,
+      });
+      await writeFile(resolve(positional[1]), outBytes);
+      process.stdout.write(`signed ${positional[0]} -> ${positional[1]} (${outBytes.length} bytes)\n`);
+      return EXIT_OK;
+    }
+
+    case 'redact': {
+      if (positional.length < 2) {
+        process.stderr.write('redact requires <in.pdf> <out.pdf> [--detect aadhaar,pan,gstin,phone] [--search "..."]\n');
+        return EXIT_USAGE;
+      }
+      const { redactPdf } = await import('./redact/index.js');
+      const pdfIn = await readFile(resolve(positional[0]));
+      const detRaw = typeof flags.get('detect') === 'string' ? String(flags.get('detect')) : '';
+      const searchRaw = typeof flags.get('search') === 'string' ? String(flags.get('search')) : '';
+      const detect = detRaw ? (detRaw.split(',').map((s) => s.trim()).filter(Boolean) as never[]) : [];
+      const search = searchRaw ? [searchRaw] : [];
+      const res = redactPdf(pdfIn, {
+        detect,
+        search,
+        allowModifySigned: flags.get('allow-modify-signed') === true,
+      });
+      await writeFile(resolve(positional[1]), res.bytes);
+      process.stdout.write(JSON.stringify(res.report, null, 2) + '\n');
+      return EXIT_OK;
+    }
+
+    case 'diff': {
+      if (positional.length < 2) {
+        process.stderr.write('diff requires <old.pdf> <new.pdf> [--redline <out.pdf>]\n');
+        return EXIT_USAGE;
+      }
+      const { diffPdfs, buildRedlinePdf } = await import('./inspect/diff.js');
+      const oldBuf = await readFile(resolve(positional[0]));
+      const newBuf = await readFile(resolve(positional[1]));
+      const granularity = (
+        flags.get('granularity') === 'char' || flags.get('granularity') === 'line'
+          ? flags.get('granularity')
+          : 'word'
+      ) as 'word' | 'char' | 'line';
+      const diff = diffPdfs(oldBuf, newBuf, { granularity });
+      const redlineOut = flags.get('redline');
+      if (typeof redlineOut === 'string') {
+        const redBytes = buildRedlinePdf(oldBuf, newBuf, { granularity });
+        await writeFile(resolve(redlineOut), redBytes);
+      }
+      process.stdout.write(JSON.stringify(diff, null, 2) + '\n');
+      return EXIT_OK;
+    }
+
+    case 'render-verified': {
+      if (positional.length < 2) {
+        process.stderr.write('render-verified requires <in.html> <out.pdf> [--expect <expectations.json>]\n');
+        return EXIT_USAGE;
+      }
+      const { ONEX } = await import('./index.js');
+      const html = await readFile(resolve(positional[0]), 'utf8');
+      const expectFile = flags.get('expect');
+      const expectJson =
+        typeof expectFile === 'string'
+          ? (JSON.parse(await readFile(resolve(expectFile), 'utf8')) as Record<string, unknown>)
+          : {};
+      const engine = await ONEX.launch();
+      try {
+        const res = await engine.renderVerified(expectJson, html, { expectations: expectJson as never });
+        await writeFile(resolve(positional[1]), res.bytes);
+        process.stdout.write(JSON.stringify({ verification: res.verification, manifest: res.manifest }, null, 2) + '\n');
+        return EXIT_OK;
+      } finally {
+        await engine.close();
+      }
+    }
+
+    case 'einvoice': {
+      if (positional.length < 2 || typeof flags.get('invoice-json') !== 'string') {
+        process.stderr.write('einvoice requires <in.html> <out.pdf> --invoice-json <invoice.json> [--irp-qr "..."]\n');
+        return EXIT_USAGE;
+      }
+      const { ONEX } = await import('./index.js');
+      const html = await readFile(resolve(positional[0]), 'utf8');
+      const invoiceData = JSON.parse(await readFile(resolve(String(flags.get('invoice-json'))), 'utf8'));
+      const irpQrRaw = flags.get('irp-qr');
+      const engine = await ONEX.launch();
+      try {
+        const res = await engine.renderEInvoice(invoiceData, html, {
+          indiaQr: typeof irpQrRaw === 'string' ? { irpPayload: irpQrRaw } : undefined,
+        });
+        await writeFile(resolve(positional[1]), res.bytes);
+        process.stdout.write(JSON.stringify({ validation: res.validation, roundTrip: res.roundTrip }, null, 2) + '\n');
+        return EXIT_OK;
+      } finally {
+        await engine.close();
+      }
     }
 
     case 'fonts': {

@@ -5,7 +5,9 @@ import {
   ONEX,
   ONEXEngine,
   VERSION,
+  buildRedlinePdf,
   chanakyaToUnicode,
+  diffPdfs,
   enforcePdfA,
   extractInvoiceData,
   extractPages,
@@ -17,14 +19,22 @@ import {
   mergePdfs,
   normalizeLegacyIndicHtml,
   optimizePdf,
+  redactPdf,
+  signPdf,
   splitPdf,
   validatePdfA,
   verifyPdfSignatures,
   watermarkPdf,
+  type CiiInvoiceInput,
+  type DiffGranularity,
+  type DocMdpLevel,
   type LegacyFontEncoding,
   type OptimizationLevel,
   type PdfALevel,
+  type PiiCategory,
+  type RedactionRegion,
   type RenderOptions,
+  type RenderVerificationExpectations,
   type WatermarkOptions,
 } from '../index.js';
 import { createLazyEngine } from '../engine/lazy-engine.js';
@@ -190,7 +200,7 @@ const TOOLS = [
   },
   {
     name: 'onex_pdfa',
-    description: 'Validate or enforce PDF/A-1b / PDF/A-2b archival compliance on a PDF.',
+    description: 'Validate or enforce PDF/A-1b, PDF/A-2b, or PDF/A-3b archival compliance on a PDF.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -198,7 +208,7 @@ const TOOLS = [
         pdfBase64: { type: 'string' },
         outputPath: { type: 'string' },
         action: { type: 'string', enum: ['validate', 'enforce'] },
-        level: { type: 'string', enum: ['PDF/A-1b', 'PDF/A-2b'] },
+        level: { type: 'string', enum: ['PDF/A-1b', 'PDF/A-2b', 'PDF/A-3b'] },
       },
     },
   },
@@ -211,6 +221,84 @@ const TOOLS = [
         text: { type: 'string' },
         html: { type: 'string' },
         encoding: { type: 'string', enum: ['auto', 'krutidev', 'chanakya'] },
+      },
+    },
+  },
+  {
+    name: 'onex_sign_pdf',
+    description: 'Cryptographically sign a PDF with PKCS#7/CMS incremental update, DocMDP permissions, and optional RFC 3161 TSA timestamp.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+        outputPath: { type: 'string' },
+        p12Path: { type: 'string' },
+        p12Base64: { type: 'string' },
+        keyPem: { type: 'string' },
+        certPem: { type: 'string' },
+        passphrase: { type: 'string' },
+        reason: { type: 'string' },
+        location: { type: 'string' },
+        docMdp: { type: 'string', enum: ['noChanges', 'formFillAndSign', 'annotate'] },
+      },
+    },
+  },
+  {
+    name: 'onex_redact_pdf',
+    description: 'True self-verified PII and content-stream PDF redaction (removes text/image operators and verifies zero leaks).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        pdfBase64: { type: 'string' },
+        outputPath: { type: 'string' },
+        detect: { type: 'array', items: { type: 'string' } },
+        search: { type: 'array', items: { type: 'string' } },
+        regions: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    name: 'onex_diff_pdfs',
+    description: 'Compute semantic word/layout/resource diff between two PDFs and optionally produce a visual redline PDF.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        oldFilePath: { type: 'string' },
+        newFilePath: { type: 'string' },
+        oldPdfBase64: { type: 'string' },
+        newPdfBase64: { type: 'string' },
+        redlineOutputPath: { type: 'string' },
+        granularity: { type: 'string', enum: ['word', 'char', 'line'] },
+      },
+    },
+  },
+  {
+    name: 'onex_render_verified',
+    description: 'Render HTML to PDF with automated post-render data verification audit and tamper-evident XMP manifest.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        html: { type: 'string' },
+        data: { type: 'object' },
+        expectations: { type: 'object' },
+        outputPath: { type: 'string' },
+        hmacSecret: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'onex_render_einvoice',
+    description: 'Render a hybrid PDF/A-3b Electronic Invoice with embedded EN 16931 CII/Factur-X XML and India GST IRP QR.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        html: { type: 'string' },
+        invoiceData: { type: 'object' },
+        outputPath: { type: 'string' },
+        profile: { type: 'string', enum: ['factur-x-minimum', 'en16931'] },
+        irpPayload: { type: 'string' },
       },
     },
   },
@@ -370,7 +458,9 @@ async function executeTool(name: string, args: Record<string, unknown>, ctx: Mcp
 
     case 'onex_pdfa': {
       const buf = await readConfinedInput(args, ctx.security);
-      const level = (args.level === 'PDF/A-1b' ? 'PDF/A-1b' : 'PDF/A-2b') as PdfALevel;
+      const level = (
+        args.level === 'PDF/A-1b' ? 'PDF/A-1b' : args.level === 'PDF/A-3b' ? 'PDF/A-3b' : 'PDF/A-2b'
+      ) as PdfALevel;
       if (args.action === 'enforce') {
         const res = enforcePdfA(buf, {
           level,
@@ -396,6 +486,130 @@ async function executeTool(name: string, args: Record<string, unknown>, ctx: Mcp
         return { text: enc === 'chanakya' ? chanakyaToUnicode(args.text) : krutiDevToUnicode(args.text) };
       }
       throw new Error('Provide "text" or "html"');
+    }
+
+    case 'onex_sign_pdf': {
+      const buf = await readConfinedInput(args, ctx.security);
+      let signer: Parameters<typeof signPdf>[1]['signer'];
+      if (typeof args.p12Path === 'string' && args.p12Path.trim()) {
+        const absP12 = checkFilePath(args.p12Path, ctx.security, process.cwd());
+        signer = {
+          p12Path: absP12,
+          passphrase: typeof args.passphrase === 'string' ? args.passphrase : undefined,
+        };
+      } else if (typeof args.p12Base64 === 'string' && args.p12Base64.trim()) {
+        signer = {
+          p12Buffer: Buffer.from(args.p12Base64.trim(), 'base64'),
+          passphrase: typeof args.passphrase === 'string' ? args.passphrase : undefined,
+        };
+      } else if (typeof args.keyPem === 'string' && typeof args.certPem === 'string') {
+        signer = {
+          keyPem: args.keyPem,
+          certPem: args.certPem,
+          passphrase: typeof args.passphrase === 'string' ? args.passphrase : undefined,
+        };
+      } else {
+        throw new Error('Provide p12Path, p12Base64, or keyPem + certPem');
+      }
+      const signed = await signPdf(buf, {
+        signer,
+        reason: typeof args.reason === 'string' ? args.reason : undefined,
+        location: typeof args.location === 'string' ? args.location : undefined,
+        docMdp:
+          args.docMdp === 'noChanges' || args.docMdp === 'formFillAndSign' || args.docMdp === 'annotate'
+            ? (args.docMdp as DocMdpLevel)
+            : undefined,
+        security: {
+          ...ctx.security,
+          fileAccessRoot: ctx.security.fileAccessRoot ?? undefined,
+          allowedHosts: ctx.security.allowedHosts ?? undefined,
+        },
+      });
+      if (typeof args.outputPath === 'string' && args.outputPath.trim()) {
+        const savedPath = await writeConfinedOutput(args.outputPath, signed, ctx.security);
+        return { savedPath, byteLength: signed.length };
+      }
+      return { pdfBase64: signed.toString('base64'), byteLength: signed.length };
+    }
+
+    case 'onex_redact_pdf': {
+      const buf = await readConfinedInput(args, ctx.security);
+      const res = redactPdf(buf, {
+        detect: Array.isArray(args.detect) ? (args.detect as PiiCategory[]) : undefined,
+        search: Array.isArray(args.search) ? (args.search as string[]) : undefined,
+        regions: Array.isArray(args.regions) ? (args.regions as RedactionRegion[]) : undefined,
+        allowModifySigned: args.allowModifySigned === true,
+      });
+      if (typeof args.outputPath === 'string' && args.outputPath.trim()) {
+        const savedPath = await writeConfinedOutput(args.outputPath, res.bytes, ctx.security);
+        return { savedPath, report: res.report };
+      }
+      return { pdfBase64: res.bytes.toString('base64'), report: res.report };
+    }
+
+    case 'onex_diff_pdfs': {
+      const oldBuf =
+        typeof args.oldPdfBase64 === 'string'
+          ? Buffer.from(args.oldPdfBase64.trim(), 'base64')
+          : await readConfinedInput({ filePath: args.oldFilePath }, ctx.security);
+      const newBuf =
+        typeof args.newPdfBase64 === 'string'
+          ? Buffer.from(args.newPdfBase64.trim(), 'base64')
+          : await readConfinedInput({ filePath: args.newFilePath }, ctx.security);
+      const granularity = (
+        args.granularity === 'char' || args.granularity === 'line' ? args.granularity : 'word'
+      ) as DiffGranularity;
+      const diff = diffPdfs(oldBuf, newBuf, { granularity });
+      if (typeof args.redlineOutputPath === 'string' && args.redlineOutputPath.trim()) {
+        const redline = buildRedlinePdf(oldBuf, newBuf, { granularity });
+        const savedPath = await writeConfinedOutput(args.redlineOutputPath, redline, ctx.security);
+        return { savedPath, summary: diff.summary, resourceChanges: diff.resourceChanges };
+      }
+      return diff;
+    }
+
+    case 'onex_render_verified': {
+      if (typeof args.html !== 'string') throw new Error('Provide "html"');
+      const eng = await ctx.getEngine();
+      const out = await eng.renderVerified(
+        (args.data && typeof args.data === 'object' ? args.data : {}) as Record<string, unknown>,
+        args.html,
+        {
+          expectations: args.expectations as RenderVerificationExpectations | undefined,
+          hmacSecret: typeof args.hmacSecret === 'string' ? args.hmacSecret : undefined,
+        },
+      );
+      if (typeof args.outputPath === 'string' && args.outputPath.trim()) {
+        const savedPath = await writeConfinedOutput(args.outputPath, out.bytes, ctx.security);
+        return { savedPath, verification: out.verification, manifest: out.manifest };
+      }
+      return {
+        pdfBase64: out.bytes.toString('base64'),
+        verification: out.verification,
+        manifest: out.manifest,
+      };
+    }
+
+    case 'onex_render_einvoice': {
+      if (typeof args.html !== 'string' || !args.invoiceData || typeof args.invoiceData !== 'object') {
+        throw new Error('Provide "html" and "invoiceData"');
+      }
+      const eng = await ctx.getEngine();
+      const out = await eng.renderEInvoice(args.invoiceData as CiiInvoiceInput, args.html, {
+        cii: { profile: args.profile === 'en16931' ? 'en16931' : 'factur-x-minimum' },
+        indiaQr: typeof args.irpPayload === 'string' ? { irpPayload: args.irpPayload } : undefined,
+      });
+      if (typeof args.outputPath === 'string' && args.outputPath.trim()) {
+        const savedPath = await writeConfinedOutput(args.outputPath, out.bytes, ctx.security);
+        return { savedPath, validation: out.validation, roundTrip: out.roundTrip, qrDecoded: out.qrDecoded };
+      }
+      return {
+        pdfBase64: out.bytes.toString('base64'),
+        xml: out.xml,
+        validation: out.validation,
+        roundTrip: out.roundTrip,
+        qrDecoded: out.qrDecoded,
+      };
     }
 
     default:

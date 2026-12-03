@@ -62,9 +62,9 @@ export interface ExtractedInvoiceData {
   tables: ExtractedTable[];
 }
 
-type Matrix6 = [number, number, number, number, number, number];
+export type Matrix6 = [number, number, number, number, number, number];
 
-function mulMatrix(a: Matrix6, b: Matrix6): Matrix6 {
+export function mulMatrix(a: Matrix6, b: Matrix6): Matrix6 {
   return [
     a[0] * b[0] + a[1] * b[2],
     a[0] * b[1] + a[1] * b[3],
@@ -85,7 +85,7 @@ function decodeUtf16Hex(hex: string): string {
   return out;
 }
 
-function parseCMap(data: Buffer): Map<number, string> {
+export function parseCMap(data: Buffer): Map<number, string> {
   const text = data.toString('latin1');
   const map = new Map<number, string>();
   const bfcharRe = /beginbfchar([\s\S]*?)endbfchar/g;
@@ -134,7 +134,7 @@ function decodePdfStr(raw: Buffer): string {
   return raw.toString('latin1');
 }
 
-function decodeWithFontMap(raw: Buffer, cmap: Map<number, string> | null): string {
+export function decodeWithFontMap(raw: Buffer, cmap: Map<number, string> | null): string {
   if (cmap && cmap.size > 0) {
     if (raw.length % 2 === 0 && raw.length > 0) {
       let two = 0;
@@ -162,12 +162,12 @@ function decodeWithFontMap(raw: Buffer, cmap: Map<number, string> | null): strin
   return decodePdfStr(raw);
 }
 
-interface ResourceFontsAndForms {
+export interface ResourceFontsAndForms {
   fonts: Map<string, Map<number, string> | null>;
   forms: Map<string, PdfStream>;
 }
 
-function loadResources(parsed: ParsedPdf, resObj: PdfObject | undefined): ResourceFontsAndForms {
+export function loadResources(parsed: ParsedPdf, resObj: PdfObject | undefined): ResourceFontsAndForms {
   const fonts = new Map<string, Map<number, string> | null>();
   const forms = new Map<string, PdfStream>();
   const res = deref(parsed, resObj);
@@ -205,7 +205,7 @@ function loadResources(parsed: ParsedPdf, resObj: PdfObject | undefined): Resour
   return { fonts, forms };
 }
 
-type StreamToken =
+export type StreamToken =
   | { kind: 'num'; val: number }
   | { kind: 'str'; raw: Buffer }
   | { kind: 'name'; val: string }
@@ -273,7 +273,7 @@ function readHexBytes(buf: Buffer, startIdx: number): { raw: Buffer; next: numbe
   return { raw, next: Math.min(buf.length, j + 1) };
 }
 
-function tokenizeContentStream(buf: Buffer): StreamToken[] {
+export function tokenizeContentStream(buf: Buffer): StreamToken[] {
   const tokens: StreamToken[] = [];
   const stackArr: StreamToken[][] = [];
   const target = (): StreamToken[] => (stackArr.length > 0 ? stackArr[stackArr.length - 1] : tokens);
@@ -353,7 +353,7 @@ function tokenizeContentStream(buf: Buffer): StreamToken[] {
   return tokens;
 }
 
-function collectLeafPages(
+export function collectLeafPages(
   parsed: ParsedPdf,
   node: PdfDict,
   inherited: { mediaBox?: PdfObject; resources?: PdfObject },

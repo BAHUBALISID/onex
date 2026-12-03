@@ -100,6 +100,9 @@ All policy violations throw `SecurityError` (`err.code`):
 | `ONEX_QUEUE_FULL` | Pending render waiters reached `maxQueueSize` (HTTP `503 Retry-After: 5`) |
 | `ONEX_QUEUE_TIMEOUT` | Queued render timed out after `queueTimeoutMs` (HTTP `503 Retry-After: 5`) |
 | `ONEX_SIGNED_DOCUMENT_IMMUTABLE` | Mutation attempted on a digitally signed PDF without `allowModifySigned: true` |
+| `ONEX_REDACTION_VERIFICATION_FAILED` | Post-redaction audit detected residual PII/target strings (`redactPdf` fail-closed guard) |
+| `ONEX_RENDER_VERIFICATION_FAILED` | Self-audit check on `renderVerified()` failed after retry |
+| `ONEX_IRP_QR_SIGNATURE_INVALID` | India IRP JWT QR signature verification failed under `renderEInvoice()` |
 | `ONEX_FILE_NOT_FOUND` / `ONEX_NOT_A_FILE` | Target local asset does not exist or is not a regular file |
 | `ONEX_SECURITY` | Generic security policy error |
 
