@@ -27,17 +27,17 @@ ONEX is engineered to render **untrusted HTML, templates, and external URLs** in
 
 1. **Launch-Time Switch Denylist**
    ONEX refuses to start Chromium with flags that weaken process isolation or open remote debugging surfaces (`--no-sandbox`, `--disable-web-security`, `--allow-file-access-from-files`, `--remote-debugging-port`, `--remote-allow-origins`, `--disable-site-isolation-trials`, `--no-zygote`).
-2. **Unified Sub-Resource, DNS-Resolution & Navigation URL Validation**
-   Every navigation and browser sub-resource request (`<img>`, `<script>`, CSS, XHR/fetch) passes through the unified `checkUrl` / `checkUrlAsync` and `isSubresourceUrlPermitted` / `isSubresourceUrlPermittedAsync` policies — verifying both literal hosts/IPs and DNS resolution results against private networks, CGNAT, IPv4-mapped IPv6 bypasses, HTTP redirects to internal addresses, and `file://` access outside `fileAccessRoot`.
-3. **Strict Path Containment (`path.relative`)**
-   `checkFilePath()` and `file://` URL validation resolve canonical paths and check containment via `path.relative`, preventing sibling-prefix bypasses (e.g. `/srv/docs-secret` when `fileAccessRoot` is `/srv/docs`) and enforcing cross-platform path boundaries.
-4. **PDF Content-Stream Sanitization**
-   `watermarkPdf()` strips control characters, bounds text length (`<= 500`), and escapes PDF literal string delimiters (`(`, `)`, `\`) so user-supplied watermark strings cannot inject PDF operators.
+2. **Unified Sub-Resource, DNS-Resolution & Redirect SSRF Validation**
+   Every navigation, browser sub-resource request (`<img>`, `<script>`, CSS, XHR/fetch), and HTTP `3xx` redirect hop (`route.fetch({ maxRedirects: 0 })`) passes through `checkUrl` / `checkUrlAsync` and `isSubresourceUrlPermitted` / `isSubresourceUrlPermittedAsync` — normalizing trailing DNS dots/zone IDs, validating IPv4/IPv6 ranges (`fe80::/10`, `fc00::/7`, IPv4-mapped/compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`), checking DNS resolution results, and blocking `file://` access outside `fileAccessRoot`. Interception helpers (`blockUrls`, `interceptRequests`, `setRequestInterception`) chain back into the context security policy via `route.fallback()`.
+3. **Strict Path & Symlink Containment (`realpathSync` + `path.relative`)**
+   `checkFilePath()` and `file://` URL validation resolve canonical realpaths (including ancestor symlink resolution for new output paths) before checking containment via `path.relative`, preventing symlink escapes and sibling-prefix bypasses (e.g. `/srv/docs-secret` when `fileAccessRoot` is `/srv/docs`).
+4. **PDF Content-Stream & HTML Attribute Sanitization**
+   `watermarkPdf()` strips control characters, bounds text length (`<= 500`), and escapes PDF literal string delimiters (`(`, `)`, `\`) so user-supplied watermark strings cannot inject PDF operators; `ensureHtmlDoc()` strips unsafe characters from `lang`.
 5. **Microservice & MCP Hardening**
-   - `onex serve` binds to `127.0.0.1` by default, enforces request body caps (`413` early abort), validates Bearer/`x-api-key` tokens via SHA-256 + `crypto.timingSafeEqual`, sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, and applies full SSRF protection on `/render`.
-   - `onex mcp` confines all file reads and writes via `checkFilePath` against explicit security roots (`process.cwd()` or `fileAccessRoot`).
-6. **Isolated Contexts & Clean Teardown**
-   Each document runs in an isolated `BrowserContext` (no shared cookies, cache, or storage). Contexts and pages close in `finally` blocks, and `engine.close()` tears down resources idempotently.
+   - `onex serve` binds to `127.0.0.1` by default, enforces Slowloris timeouts (`requestTimeout = 60s`, `headersTimeout = 15s`) and request body caps (`413` early abort), validates Bearer/`x-api-key` tokens via SHA-256 + `crypto.timingSafeEqual`, sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, bounds split/merge array sizes, and applies full SSRF protection on `/render`.
+   - `onex mcp` confines all file reads and writes via `checkFilePath` against explicit security roots (`process.cwd()` or `fileAccessRoot`) and caps merge/split batch bounds.
+6. **Isolated Contexts, CSP-Safe Evaluation & Clean Teardown**
+   Each document runs in an isolated `BrowserContext` (no shared cookies, cache, or storage). Multi-argument Puppeteer evaluation (`evaluate`, `$eval`, `$$eval`, `waitForFunction`, `ElementHandle.evaluate`) uses CDP `Runtime.callFunctionOn` rather than in-page `new Function()`, preventing `unsafe-eval`/Trusted-Types failures and `window.Function` monkey-patching. Contexts and pages close in `finally` blocks, and `engine.close()` tears down resources idempotently.
 
 ---
 

@@ -229,6 +229,15 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       if (urlPath === '/split') {
         const raw = decodeBase64Pdf(body.pdfBase64);
         if (typeof body.chunkSize === 'number' || Array.isArray(body.ranges)) {
+          if (
+            typeof body.chunkSize === 'number' &&
+            (!Number.isInteger(body.chunkSize) || body.chunkSize < 1 || body.chunkSize > 1000)
+          ) {
+            throw new HttpBodyError(400, '"chunkSize" must be an integer between 1 and 1000');
+          }
+          if (Array.isArray(body.ranges) && body.ranges.length > 100) {
+            throw new HttpBodyError(400, 'Too many ranges in one split request (max 100)');
+          }
           const chunks = splitPdf(raw, {
             chunkSize: typeof body.chunkSize === 'number' ? body.chunkSize : undefined,
             ranges: Array.isArray(body.ranges) ? (body.ranges as Array<string | number[]>) : undefined,
@@ -279,6 +288,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  server.requestTimeout = 60_000;
+  server.headersTimeout = 15_000;
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

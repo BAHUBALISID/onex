@@ -412,6 +412,9 @@ export class ONEXDocument {
   getMetadata(): DocumentMetadata {
     return { ...this.metadata };
   }
+  getSecurity(): ResolvedSecurity {
+    return this.security;
+  }
 
   private async livePage() {
     if (this.closed) throw new Error('Document is closed');
@@ -764,7 +767,7 @@ export class ONEXDocument {
       const url = route.request().url();
       const blocked = patterns.some((p) => (typeof p === 'string' ? url.includes(p) : p.test(url)));
       if (blocked) return route.abort();
-      return route.continue();
+      return route.fallback();
     });
     return this;
   }
@@ -788,7 +791,7 @@ export class ONEXDocument {
           });
         }
       }
-      return route.continue();
+      return route.fallback();
     });
     return this;
   }
@@ -1387,10 +1390,57 @@ export class ONEXEngine {
   }
 
   private installResourcePolicy(context: BrowserContext, security: ResolvedSecurity): void {
+    const enforceNetworkPolicy =
+      security.blockPrivateNetwork || security.allowedHosts !== null || security.blockedHosts.length > 0;
     void context.route('**/*', async (route) => {
-      const url = route.request().url();
-      const permitted = await isSubresourceUrlPermittedAsync(url, security);
-      return permitted ? route.continue() : route.abort();
+      const initialUrl = route.request().url();
+      const permitted = await isSubresourceUrlPermittedAsync(initialUrl, security);
+      if (!permitted) {
+        return route.abort('blockedbyclient');
+      }
+      if (!enforceNetworkPolicy || (!initialUrl.startsWith('http://') && !initialUrl.startsWith('https://'))) {
+        return route.continue();
+      }
+      let resp: Awaited<ReturnType<typeof route.fetch>> | null = null;
+      try {
+        let currentUrl = initialUrl;
+        let currentMethod = route.request().method();
+        resp = await route.fetch({ maxRedirects: 0 });
+        let hops = 0;
+        while (resp.status() >= 300 && resp.status() < 400) {
+          const loc = resp.headers()['location'];
+          if (!loc) break;
+          if (hops >= 10) {
+            return await route.abort('blockedbyclient');
+          }
+          hops++;
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(loc, currentUrl).href;
+          } catch {
+            return await route.abort('blockedbyclient');
+          }
+          if (!(await isSubresourceUrlPermittedAsync(nextUrl, security))) {
+            return await route.abort('blockedbyclient');
+          }
+          const status = resp.status();
+          const stale = resp;
+          resp = null;
+          await stale.dispose().catch(() => undefined);
+          currentUrl = nextUrl;
+          if (status !== 307 && status !== 308 && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+            currentMethod = 'GET';
+          }
+          resp = await route.fetch({ url: currentUrl, method: currentMethod, maxRedirects: 0 });
+        }
+        await route.fulfill({ response: resp });
+      } catch {
+        await route.abort('failed').catch(() => undefined);
+      } finally {
+        if (resp) {
+          await resp.dispose().catch(() => undefined);
+        }
+      }
     });
   }
 
@@ -1411,13 +1461,14 @@ export class ONEXEngine {
 }
 
 function ensureHtmlDoc(html: string, lang: string | null): string {
+  const safeLang = lang ? lang.replace(/[^A-Za-z0-9_-]/g, '') : '';
   if (/<html[\s>]/i.test(html)) {
-    if (lang && !/<html[^>]*\slang=/i.test(html)) {
-      return html.replace(/<html/i, `<html lang="${lang}"`);
+    if (safeLang && !/<html[^>]*\slang=/i.test(html)) {
+      return html.replace(/<html/i, `<html lang="${safeLang}"`);
     }
     return html;
   }
-  return `<!DOCTYPE html><html${lang ? ` lang="${lang}"` : ''}><head><meta charset="utf-8"></head><body>${html}</body></html>`;
+  return `<!DOCTYPE html><html${safeLang ? ` lang="${safeLang}"` : ''}><head><meta charset="utf-8"></head><body>${html}</body></html>`;
 }
 
 const LENGTH_UNITS: Record<string, number> = {

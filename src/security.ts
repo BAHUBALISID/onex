@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises';
-import { statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { isAbsolute, resolve, relative, dirname } from 'node:path';
+import { basename, isAbsolute, resolve, relative, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 export interface SecurityOptions {
@@ -52,13 +52,22 @@ export class SecurityError extends Error {
   }
 }
 
+function normalizeHost(hostname: string): string {
+  return hostname
+    .toLowerCase()
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]
+    .replace(/\.+$/, '');
+}
+
 export function resolveSecurity(opts: SecurityOptions = {}): ResolvedSecurity {
   return {
     allowFileAccess: opts.allowFileAccess ?? DEFAULT_SECURITY.allowFileAccess,
     fileAccessRoot: opts.fileAccessRoot ? resolve(opts.fileAccessRoot) : null,
     allowedSchemes: opts.allowedSchemes ?? DEFAULT_SECURITY.allowedSchemes,
-    allowedHosts: opts.allowedHosts && opts.allowedHosts.length > 0 ? opts.allowedHosts.map((h) => h.toLowerCase()) : null,
-    blockedHosts: (opts.blockedHosts ?? []).map((h) => h.toLowerCase()),
+    allowedHosts: opts.allowedHosts && opts.allowedHosts.length > 0 ? opts.allowedHosts.map(normalizeHost) : null,
+    blockedHosts: (opts.blockedHosts ?? []).map(normalizeHost),
     blockPrivateNetwork: opts.blockPrivateNetwork ?? DEFAULT_SECURITY.blockPrivateNetwork,
     maxPages: opts.maxPages ?? DEFAULT_SECURITY.maxPages,
     maxInputBytes: opts.maxInputBytes ?? DEFAULT_SECURITY.maxInputBytes,
@@ -67,9 +76,29 @@ export function resolveSecurity(opts: SecurityOptions = {}): ResolvedSecurity {
   };
 }
 
+function canonicalizePath(targetPath: string): string {
+  let cur = resolve(targetPath);
+  const tail: string[] = [];
+  for (;;) {
+    if (existsSync(cur)) {
+      try {
+        return resolve(realpathSync(cur), ...tail);
+      } catch {
+        return resolve(cur, ...tail);
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) {
+      return resolve(targetPath);
+    }
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+}
+
 function isPathInsideRoot(absTarget: string, absRoot: string): boolean {
   const norm = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
-  const rel = relative(norm(resolve(absRoot)), norm(resolve(absTarget)));
+  const rel = relative(norm(canonicalizePath(absRoot)), norm(canonicalizePath(absTarget)));
   if (rel === '') return true;
   if (rel === '..' || rel.startsWith('..' + '/') || rel.startsWith('..' + '\\')) return false;
   if (isAbsolute(rel)) return false;
@@ -85,38 +114,92 @@ function isPrivateIpv4Octets(a: number, b: number): boolean {
   return false;
 }
 
+function parseIpv4Parts(text: string): [number, number, number, number] | null {
+  const m = text.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const nums = [m[1], m[2], m[3], m[4]].map((n) => parseInt(n, 10));
+  if (nums.some((n) => n < 0 || n > 255)) return null;
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function parseIpv6Words(ip: string): number[] | null {
+  let addr = ip;
+  const lastColon = addr.lastIndexOf(':');
+  let embeddedV4Words: number[] | null = null;
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const v4 = parseIpv4Parts(addr.slice(lastColon + 1));
+    if (!v4) return null;
+    embeddedV4Words = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+    addr = lastColon > 0 && addr[lastColon - 1] === ':' ? addr.slice(0, lastColon + 1) : addr.slice(0, lastColon);
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const parseGroup = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+      out.push(parseInt(tok, 16));
+    }
+    return out;
+  };
+  const left = parseGroup(halves[0]);
+  if (!left) return null;
+  const right = halves.length === 2 ? parseGroup(halves[1]) : [];
+  if (!right) return null;
+  const v4Len = embeddedV4Words ? 2 : 0;
+  const totalProvided = left.length + right.length + v4Len;
+  if (halves.length === 1 && totalProvided !== 8) return null;
+  if (halves.length === 2 && totalProvided >= 8) return null;
+  const missingZeros = halves.length === 2 ? 8 - totalProvided : 0;
+  return [...left, ...new Array<number>(missingZeros).fill(0), ...right, ...(embeddedV4Words ?? [])];
+}
+
+function isPrivateIpv6Words(w: number[]): boolean {
+  if (w.every((x) => x === 0)) return true;
+  if (w.slice(0, 7).every((x) => x === 0) && w[7] === 1) return true;
+  if ((w[0] & 0xfe00) === 0xfc00) return true;
+  if ((w[0] & 0xffc0) === 0xfe80) return true;
+  if ((w[0] & 0xff00) === 0xff00) return true;
+  if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && (w[5] === 0xffff || w[5] === 0)) {
+    return isPrivateIpv4Octets((w[6] >> 8) & 0xff, w[6] & 0xff);
+  }
+  if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
+    return isPrivateIpv4Octets((w[6] >> 8) & 0xff, w[6] & 0xff);
+  }
+  if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 1) return true;
+  if (w[0] === 0x2002) {
+    return isPrivateIpv4Octets((w[1] >> 8) & 0xff, w[1] & 0xff);
+  }
+  return false;
+}
+
 export function isPrivateHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const h = normalizeHost(hostname);
   if (!h) return true;
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
   if (h === '0.0.0.0' || h === '::' || h === '::1') return true;
 
-  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  const ipv4 = parseIpv4Parts(h);
   if (ipv4) {
-    return isPrivateIpv4Octets(parseInt(ipv4[1], 10), parseInt(ipv4[2], 10));
+    return isPrivateIpv4Octets(ipv4[0], ipv4[1]);
   }
 
-  const mappedDotted = h.match(/^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (mappedDotted) {
-    return isPrivateIpv4Octets(parseInt(mappedDotted[1], 10), parseInt(mappedDotted[2], 10));
+  if (h.includes(':')) {
+    const words = parseIpv6Words(h);
+    if (words) return isPrivateIpv6Words(words);
+    if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb')) {
+      return true;
+    }
   }
-
-  const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (mappedHex) {
-    const hi = parseInt(mappedHex[1], 16);
-    const a = (hi >> 8) & 0xff;
-    const b = hi & 0xff;
-    return isPrivateIpv4Octets(a, b);
-  }
-
-  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
   return false;
 }
 
 const dnsCache = new Map<string, { resolvedToPrivate: boolean; expiresAt: number }>();
 
 export async function resolvesToPrivateIp(hostname: string): Promise<boolean> {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const h = normalizeHost(hostname);
   if (!h) return true;
   if (isPrivateHost(h)) return true;
   if (isIP(h) !== 0) return false;
@@ -182,7 +265,7 @@ export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): 
       'ONEX_SCHEME_BLOCKED',
     );
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = normalizeHost(parsed.hostname);
   if (sec.blockedHosts.includes(host)) {
     throw new SecurityError(`Host ${host} is blocked`, 'ONEX_HOST_BLOCKED');
   }
@@ -201,7 +284,7 @@ export function checkUrl(url: string, sec: ResolvedSecurity, purpose = 'load'): 
 export async function checkUrlAsync(url: string, sec: ResolvedSecurity, purpose = 'load'): Promise<URL> {
   const parsed = checkUrl(url, sec, purpose);
   if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && sec.blockPrivateNetwork) {
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const host = normalizeHost(parsed.hostname);
     if (await resolvesToPrivateIp(host)) {
       throw new SecurityError(
         `Host ${host} resolves to a private network IP (SSRF protection)`,
