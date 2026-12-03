@@ -1,6 +1,7 @@
 # Changelog
 
-## Unreleased (SaaS/ERP, GovTech & Trust Compliance Suite)
+## 1.4.0
+Enterprise SaaS/ERP, Indian GovTech, Cryptographic Signing, True Redaction, Semantic Diff, Self-Auditing Renders & Hybrid E-Invoice Release.
 - **Digital signing suite (`signPdf`):** Added incremental append writer `writePdfIncremental()` preserving byte-level prior signatures, hand-rolled ASN.1 DER encoder (`src/compliance/der.ts`) + PKCS#12/PFX container extraction, external eToken/PKCS#11 callback support, visual Form XObject badges, DocMDP permissions (`/P 1|2|3`), and SSRF-checked RFC 3161 TSA timestamping; upgraded `verifyPdfSignatures()` to check all `SignerInfo`s, chain validation (`trustedCaPem`), certificate validity windows, timestamps, and widget-only `/FT /Sig` signature locking.
 - **Self-verified content-stream redaction (`redactPdf`):** Added pure-JS surgical text & image XObject removal with Indian PII recognizers (`aadhaar`, `pan`, `gstin`, `phone`, `ifsc`, `email`, Luhn `creditCard`), dropped image GC purging, metadata scrubbing, and fail-closed post-redaction extraction verification (`ONEX_REDACTION_VERIFICATION_FAILED`, exported also at `onex-pdf/redact`).
 - **Semantic PDF diff (`diffPdfs`, `buildRedlinePdf`):** Added three-layer word/char/line Myers LCS diff, bounding-box move detection, font/image/metadata resource auditing, and visual green/red strikethrough redline PDF rendering.
