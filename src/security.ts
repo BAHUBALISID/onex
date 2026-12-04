@@ -350,7 +350,7 @@ export function statFile(path: string): { size: number } {
   }
   return { size: st.size };
 }
-
+//all security function
 export function pathToConfinedFileUrl(path: string, sec: ResolvedSecurity, ...roots: string[]): URL {
   const abs = checkFilePath(path, sec, ...roots);
   return pathToFileURL(abs);
